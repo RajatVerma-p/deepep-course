@@ -1,0 +1,205 @@
+<section class="module" id="module-6" style="background: var(--color-bg-warm)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">06</span>
+      <h1 class="module-title">Performance PRs: How the Team Optimizes</h1>
+      <p class="module-subtitle">Real pull requests from the DeepEP repo showing the reasoning, techniques, and measurement discipline behind production-grade optimization.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">PR #605: EPv2 — The Architecture Rewrite</h2>
+        <p>
+          The biggest performance PR in DeepEP history. EPv2 achieved up to
+          <strong>1.3x peak performance</strong> while reducing SM usage from 24 to just 4-6 for
+          V3-style training — a 4x improvement in SM efficiency.
+        </p>
+
+        <div class="step-cards animate-in">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <strong>Switch from NVSHMEM to NCCL Gin backend</strong>
+              <p>NVSHMEM required a separate installation, used large memory footprints, and could not reuse existing NCCL communicators. Gin is header-only, lightweight, and composable with the rest of your NCCL collective calls.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <strong>Fully JIT kernel compilation</strong>
+              <p>Eliminated the CUDA build step from installation. Kernels are compiled at first use and cached. Reduces the barrier to deployment in constrained environments (Docker, pip wheels).</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <strong>Analytical SM calculation</strong>
+              <p>Replaced auto-tuning with a mathematical model. Given hidden dim, num_topk, NIC bandwidth, and NVLink bandwidth, computes the theoretically optimal SM count. Zero warmup overhead.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">4</div>
+            <div class="step-body">
+              <strong>New GEMM layout for larger EP scale</strong>
+              <p>Unified high-throughput and low-latency APIs under one ElasticBuffer. Supports EP domains up to EP2048 (2048 GPUs for expert parallelism) — V1 topped out at much smaller configurations.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-perf animate-in">
+          <div class="callout-icon">📈</div>
+          <div class="callout-content">
+            <strong class="callout-title">Benchmark Result (V2 vs V1, SM90, EP 8x2)</strong>
+            <p>V1: 24 SMs, ~70 GB/s bottleneck bandwidth. V2: 12 SMs, 90 GB/s bottleneck bandwidth. Less hardware resource, higher performance — because V2 better utilizes the NIC bandwidth by reducing coordination overhead.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">PR #504: Hybrid-EP Optimization — 6 Targeted Fixes</h2>
+        <p>
+          Not all optimizations are architectural rewrites. PR #504 shows the systematic,
+          small-increment optimization style: identify every inefficiency, measure, fix.
+          Six changes in one PR:
+        </p>
+
+        <div class="pattern-cards animate-in">
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">🗺️</div>
+            <h4 class="pattern-title">Topo-Aware RDMA</h4>
+            <p class="pattern-desc">Added topology detection for RDMA paths. Previously assumed a uniform network; now detects rail topology and picks shortest-path routes for each rank pair.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">📏</div>
+            <h4 class="pattern-title">Small Hidden / Large EP</h4>
+            <p class="pattern-desc">Optimized the common case of smaller hidden dimensions at large EP scale. Prior code was tuned for large hidden+small EP; this fixed the inverse case for wider deployments.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-3)">
+            <div class="pattern-icon" style="background: var(--color-actor-3)">🔄</div>
+            <h4 class="pattern-title">Merged 2 Syncs to 1</h4>
+            <p class="pattern-desc">Two consecutive barrier synchronizations were merged into one. Each barrier costs a round-trip latency; eliminating one removes ~50-200 microseconds per dispatch call.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-4)">
+            <div class="pattern-icon" style="background: var(--color-actor-4)">📐</div>
+            <h4 class="pattern-title">Dynamic Sequence Length</h4>
+            <p class="pattern-desc">RDMA path now handles variable sequence lengths without reallocation. Previously required worst-case buffer sizing; now adapts dynamically per batch.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">PR #588: Permute/Unpermute Fusion</h2>
+        <p>
+          One of the hardest performance wins: eliminating memory reads. Before the dispatch kernel
+          can send tokens, it must permute them — reorder from per-token layout to per-expert layout.
+          Before PR #588, this was a separate kernel launch. After: fused into the dispatch kernel itself.
+        </p>
+
+        <div class="callout callout-info animate-in">
+          <div class="callout-icon">💡</div>
+          <div class="callout-content">
+            <strong class="callout-title">Why Kernel Fusion Matters</strong>
+            <p>Every standalone kernel launch costs: GPU memory write (of permuted tokens), GPU memory read (to pack them for RDMA). A fused kernel eliminates that intermediate write-then-read pair. For 7168-dimensional tokens at FP8, that is 7168 bytes per token written and then immediately re-read — pure wasted bandwidth. Fusion also reduces kernel launch overhead (each CUDA kernel launch costs ~5-10 microseconds of GPU scheduler time).</p>
+          </div>
+        </div>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">BEFORE (two kernels)</span>
+            <pre><code>
+<span class="code-comment"># Kernel 1: permute tokens to expert layout</span>
+permuted = <span class="code-function">permute_kernel</span>(tokens, topk_idx)
+<span class="code-comment"># ↑ writes 7168 bytes/token to GPU memory</span>
+
+<span class="code-comment"># Kernel 2: pack + RDMA send</span>
+<span class="code-function">dispatch_kernel</span>(permuted, ...)
+<span class="code-comment"># ↑ reads those 7168 bytes back immediately</span>
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">Old code: two separate GPU programs</p>
+              <p class="tl">First: rearrange tokens in order of destination expert</p>
+              <p class="tl">This writes the full token buffer to GPU memory</p>
+              <p class="tl">Then: pack tokens and trigger RDMA sends</p>
+              <p class="tl">This immediately reads the same buffer we just wrote</p>
+              <p class="tl">The round-trip to GPU memory is pure waste — no computation happened</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: How would you measure whether a kernel fusion actually improved performance?</strong>
+            <p>Three-step measurement discipline: (1) Baseline: use NVIDIA Nsight Compute to profile the two-kernel path. Record total GPU memory read/write bytes, kernel duration, and memory bandwidth utilization. (2) After fusion: profile the single fused kernel. The fused version should show fewer total bytes accessed (no intermediate buffer) and lower total duration. (3) End-to-end: run a full dispatch-combine cycle with a realistic batch size and compare wall-clock throughput (GB/s) before and after. Watch for cases where the fusion hurts register pressure or increases kernel complexity enough to offset the memory bandwidth savings — this happens if the fused kernel becomes register-bound.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">PR #642: Fence Before TMA Load — A Correctness + Performance Fix</h2>
+        <p>
+          Not all performance PRs are pure optimization. PR #642 adds a
+          <span class="term" data-definition="Memory fence / barrier: a hardware instruction that ensures all prior memory operations have completed before proceeding. In CUDA, mbarrier is a special shared-memory fence used to synchronize between threads in a block or signal completion to waiting threads.">fence.proxy.async</span>
+          instruction between an mbarrier wait and a TMA load.
+          This is a correctness fix that also prevents a stall.
+        </p>
+
+        <div class="callout callout-warning animate-in">
+          <div class="callout-icon">⚠️</div>
+          <div class="callout-content">
+            <strong class="callout-title">The Bug Without the Fence</strong>
+            <p>On Hopper GPUs, TMA loads and mbarrier operations can be observed out-of-order by the async proxy agent unless a fence is inserted. Without the fence, a TMA load could start before the mbarrier confirming data arrival is fully visible — causing the kernel to read garbage data. The fence ensures the "data is ready" signal is fully propagated to all proxy agents before the TMA load begins.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: How do you debug a data corruption issue in a distributed GPU kernel?</strong>
+            <p>Methodical approach: (1) First establish if it is deterministic — run 10x with the same seed. Non-deterministic implies a race condition or ordering issue; deterministic implies a logic bug. (2) Reduce scope: test with N=2 GPUs, smallest possible batch, simple routing patterns. (3) Add kernel-side assertions: CUDA_LAUNCH_BLOCKING=1 + assert() inside kernels to catch invalid values early. (4) Compare against a CPU reference implementation of the same dispatch logic. (5) Use compute-sanitizer (the successor to cuda-memcheck) which detects race conditions and invalid memory accesses. (6) For ordering issues specifically: PTX-level analysis using EP_JIT_DUMP_PTX=1 to examine the exact instruction sequence and verify fence placement matches the GPU memory consistency model for that architecture.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 6 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module6">
+          <div class="quiz-question-block"
+               data-correct="option-c"
+               data-explanation-right="Right. The analytical SM calculator uses: NIC bandwidth (determines RDMA throughput ceiling), NVLink bandwidth (determines intranode throughput ceiling), hidden dimension (bytes per token), and num_topk (how many sends per token). From these, it calculates the minimum SMs needed to keep the NIC fully saturated — adding more SMs beyond that point wastes cores without improving throughput."
+               data-explanation-wrong="Think about what determines how fast the communication can go. The bottleneck is the network hardware (NIC or NVLink). How many SMs do you need to keep that hardware fully utilized? What parameters describe the data rate vs the hardware bandwidth?">
+            <h3 class="quiz-question">The analytical SM calculator in V2 needs to know which parameters to compute the optimal SM count? (Select all that conceptually apply)</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>GPU clock speed, CUDA driver version, and PyTorch version</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Number of attention heads, sequence length, and key/value dimension</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>NIC bandwidth, NVLink bandwidth, hidden dimension, and num_topk — i.e., the data rate vs hardware bandwidth</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Number of layers, total model parameters, and optimizer state size</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module6')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module6')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>

@@ -1,0 +1,180 @@
+<section class="module" id="module-4" style="background: var(--color-bg-warm)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">04</span>
+      <h1 class="module-title">RDMA &amp; NVLink</h1>
+      <p class="module-subtitle">How GPUs talk directly to each other without wasting CPU cycles — the two hardware highways that make DeepEP fast.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Why Normal Networking Is Too Slow</h2>
+        <p>
+          Standard
+          <span class="term" data-definition="TCP/IP: the networking protocol stack used by the internet and most enterprise networks. Data flows: GPU memory → CPU → kernel network stack → NIC → network → NIC → CPU → GPU memory. Each step adds latency and wastes GPU cycles waiting.">TCP/IP</span>
+          networking requires data to bounce through the CPU: GPU copies to CPU memory,
+          CPU hands it to the kernel network stack, the NIC sends it, the remote CPU receives it
+          and copies to GPU memory. For a 7168-dimensional token at BF16, that is 14KB touching
+          the CPU at every send. At millions of tokens per second, this is catastrophic.
+        </p>
+        <p>
+          <span class="term" data-definition="RDMA (Remote Direct Memory Access): a network technology where one GPU can write directly into another GPU's memory over the network, completely bypassing the CPU and kernel. The CPU only registers the memory buffers once at startup — after that, every transfer is GPU-driven.">RDMA</span>
+          eliminates all of that. After a one-time registration of GPU memory buffers
+          (which DeepEP&apos;s ElasticBuffer handles at initialization), the GPU can
+          write directly into remote GPU memory over
+          <span class="term" data-definition="InfiniBand: a high-performance network fabric used in AI data centers. Unlike Ethernet, InfiniBand was designed specifically for low-latency, high-bandwidth cluster communication. A CX7 InfiniBand NIC provides ~400 Gb/s (~50 GB/s) per port.">InfiniBand</span>
+          — no CPU, no kernel, no TCP stack.
+        </p>
+
+        <div class="pattern-cards animate-in">
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-5)">
+            <div class="pattern-icon" style="background: var(--color-actor-5)">🐢</div>
+            <h4 class="pattern-title">TCP Path</h4>
+            <p class="pattern-desc">GPU → CPU copy → kernel net stack → NIC → network → NIC → CPU → GPU copy. 5+ memory copies, microseconds of software latency, CPU is fully involved.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">⚡</div>
+            <h4 class="pattern-title">RDMA Path</h4>
+            <p class="pattern-desc">GPU DMA → NIC → network → NIC → GPU DMA. Zero CPU involvement. One memory copy (source GPU to NIC), one at destination. Sub-microsecond software overhead.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">How RDMA Works: Queue Pairs</h2>
+        <p>
+          RDMA uses a
+          <span class="term" data-definition="Queue Pair (QP): the fundamental unit of RDMA communication. Each QP has a Send Queue and a Receive Queue. The sender posts a 'work request' describing source address, destination address, and size. The NIC processes it independently of the CPU. DeepEP's Gin backend manages these QPs.">Queue Pair (QP)</span>
+          abstraction. Think of it like a pre-addressed envelope slot:
+          once you set up the QP (address, memory registration), posting a write is like
+          dropping a letter in the slot — the postal service (NIC) handles delivery,
+          you do not wait around.
+        </p>
+
+        <div class="step-cards animate-in">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <strong>Memory Registration (at startup)</strong>
+              <p>DeepEP registers GPU communication buffers with the InfiniBand HCA (Host Channel Adapter). This gives the NIC physical addresses to read/write without CPU mediation.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <strong>QP Connection Setup (at startup)</strong>
+              <p>All-to-all QP connections are established between every rank pair. With 256 ranks and 8 QPs per connection, this is managed analytically by Gin to avoid QP exhaustion.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <strong>RDMA Write during dispatch</strong>
+              <p>The dispatch CUDA kernel posts write work requests to the NIC. The NIC DMA-reads packed token data from the source GPU and DMA-writes it to the pre-registered destination buffer on the remote GPU.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">4</div>
+            <div class="step-body">
+              <strong>Completion Signaling via mbarrier</strong>
+              <p>A memory barrier flag in the destination buffer is atomically incremented when all tokens for that batch arrive. The receive kernel polls this flag using GPU-side atomic reads — no CPU round trip.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">NVLink: The Intranode Superhighway</h2>
+        <p>
+          When experts are on GPUs in the same physical server, DeepEP uses
+          <span class="term" data-definition="NVLink: NVIDIA's proprietary high-speed interconnect between GPUs on the same server. On Hopper (H100), NVLink 4.0 provides 900 GB/s of total GPU-to-GPU bandwidth. On Blackwell (B200), it is even higher. This is 10x+ faster than RDMA over InfiniBand.">NVLink</span>
+          instead of RDMA. The difference is staggering:
+        </p>
+
+        <div class="badge-list animate-in">
+          <div class="badge-item">
+            <code class="badge-code">NVLink (SM100, EP8)</code>
+            <span class="badge-desc">726–740 GB/s bidirectional — nearly saturates the hardware limit with DeepEP V2</span>
+          </div>
+          <div class="badge-item">
+            <code class="badge-code">RDMA CX7 (EP 8x2)</code>
+            <span class="badge-desc">~90 GB/s — limited by NIC bandwidth, not network switch or PCIe</span>
+          </div>
+          <div class="badge-item">
+            <code class="badge-code">PCIe (no NVLink)</code>
+            <span class="badge-desc">~64 GB/s theoretical, ~30 GB/s practical — last resort for non-NVLink setups</span>
+          </div>
+        </div>
+
+        <p style="margin-top: var(--space-6)">
+          NVLink transfers are initiated by the same CUDA kernels but write to peer GPU memory
+          using
+          <span class="term" data-definition="TMA (Tensor Memory Accelerator): an H100/B200 hardware unit that handles bulk memory copies between SMEM and GMEM — or between peer GPUs over NVLink — without SM occupancy. The Hybrid-EP branch exploits TMA for minimal SM usage during NVLink transfers.">TMA (Tensor Memory Accelerator)</span>
+          instructions where available, eliminating SM occupation for the copy itself.
+        </p>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Traffic Isolation: Preventing Interference</h2>
+        <p>
+          In a shared cluster, multiple jobs might use the same InfiniBand fabric simultaneously.
+          Without traffic isolation, EP traffic and other training traffic (e.g., all-reduce for DP/TP)
+          can compete for the same virtual lanes and degrade each other.
+        </p>
+
+        <div class="callout callout-info animate-in">
+          <div class="callout-icon">💡</div>
+          <div class="callout-content">
+            <strong class="callout-title">Virtual Lanes in InfiniBand</strong>
+            <p>InfiniBand switches support multiple Virtual Lanes (VLs) — think of them as separate priority lanes on a highway. DeepEP V2 lets you set the service level index via EP_OVERRIDE_RDMA_SL or the sl_idx argument, assigning EP traffic to a dedicated lane separate from all-reduce and other workloads.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: Why does DeepEP recommend disabling congestion control on InfiniBand?</strong>
+            <p>Congestion control in InfiniBand works by throttling senders when a switch buffer fills up. For EP dispatch, the communication pattern is bursty and highly synchronized — all ranks dispatch at the same moment. Congestion control would reduce bandwidth exactly when you need it most. The recommendation is to instead use traffic isolation (separate VLs for EP vs other traffic) and adaptive routing (distributing flows across multiple physical paths) to prevent congestion in the first place, rather than reacting to it after the fact.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 4 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module4">
+          <div class="quiz-question-block"
+               data-correct="option-d"
+               data-explanation-right="Correct. RDMA requires pre-registering memory buffers with the NIC so the NIC has physical addresses to use. If you allocate a new tensor mid-run and try to RDMA-write it without registration, the NIC has no mapping for that address. This is why DeepEP pre-allocates fixed communication buffers in ElasticBuffer at initialization time."
+               data-explanation-wrong="Think about what RDMA needs at the hardware level: the NIC must know the physical address of the memory it is reading from and writing to. What happens if you try to use an unregistered address?">
+            <h3 class="quiz-question">A developer tries to bypass DeepEP and manually initiate an RDMA write from a freshly-allocated PyTorch tensor to a remote GPU. The NIC throws an error. Why?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>PyTorch tensors cannot be used with RDMA because they have gradient tracking overhead</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The InfiniBand QP connection has not been established for this rank pair yet</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>RDMA writes require BF16 tensors; arbitrary PyTorch dtypes are not supported</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The tensor memory has not been registered with the NIC, so the HCA has no physical address mapping for it</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module4')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module4')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>

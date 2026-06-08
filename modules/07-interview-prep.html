@@ -1,0 +1,202 @@
+<section class="module" id="module-7" style="background: var(--color-bg)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">07</span>
+      <h1 class="module-title">Interview Prep: Senior Engineer Questions</h1>
+      <p class="module-subtitle">12 interview questions at the senior/staff level — with detailed answers that show the depth interviewers expect.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Systems Design: All-to-All Communication</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q1: What is the all-to-all communication pattern and why is it a bottleneck in MoE?</strong>
+            <p>All-to-all is a collective operation where every process sends a unique piece of data to every other process. Unlike all-reduce (which aggregates, so data size stays constant), all-to-all has data volume proportional to N (number of ranks). For MoE: each GPU generates tokens, routes them via a learned gating network, and must send each token to the GPU holding its assigned expert — different tokens go to different destinations. The bottleneck is bandwidth: with EP=256, each dispatch step moves O(batch_size * hidden_dim * num_topk) bytes across the fabric. At 8K tokens, hidden=7168, top-8, BF16: that is 8192 * 7168 * 8 * 2 bytes = ~900MB per dispatch per layer. At 61 layers in DeepSeek-V3, the total communication volume per forward pass is enormous — which is exactly why DeepEP exists to optimize it.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q2: How does DeepEP achieve overlap between communication and computation?</strong>
+            <p>DeepEP exploits the fact that CUDA supports multiple streams executing concurrently. Dispatch runs on a dedicated communication stream. The model code immediately returns to the caller with an EventOverlap object that wraps a CUDA event. The caller then runs computation on the main stream (e.g., local expert GEMMs or attention). When results are needed, the caller calls event.current_stream_wait(), which inserts a CUDA stream-to-stream wait dependency — the main stream blocks only if the comm stream has not finished yet. If local computation takes longer than communication (the ideal case), there is zero wait. The GPU SM utilization stays high throughout. In practice, overlap is most effective when the model has enough local work to fill the communication window — for very large batches, this is easy; for decode with batch_size=1, it is harder.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Networking Deep Dives</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q3: What is RDMA and how does it differ from standard TCP/IP GPU communication?</strong>
+            <p>RDMA (Remote Direct Memory Access) allows a NIC to read from or write to remote memory without involving the remote CPU. The key difference from TCP/IP: in TCP, data travels GPU memory → PCIe → CPU DRAM → kernel socket buffer → NIC → network → NIC → kernel socket buffer → CPU DRAM → PCIe → GPU memory — touching the CPU twice and adding software latency at every step. With RDMA (InfiniBand or RoCE): after a one-time setup phase where both sides register memory buffers with the HCA, the GPU can post a write work request to the NIC, which directly DMAs from source GPU memory and writes to the pre-registered destination buffer in the remote GPU — zero CPU involvement, one memory copy at each end. Latency: TCP typically 50-100+ microseconds end-to-end per small message; RDMA: 1-3 microseconds. For EP dispatch where a rank sends different chunks to each of 255 other ranks simultaneously, RDMA is the only viable approach at scale.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q4: What is a Queue Pair and how does DeepEP manage QP scalability at EP=256?</strong>
+            <p>A Queue Pair (QP) is an InfiniBand abstraction: a pair of work queues (Send Queue + Receive Queue) representing a connection between two endpoints. Each QP requires NIC resources. The problem at EP=256: a fully-connected topology needs 256*255/2 = 32,640 QPs if each rank pair has one. Most NICs support at most a few thousand QPs total. DeepEP solves this through the NCCL Gin backend, which: (a) uses multi-path routing (multiple QPs per pair, each carrying different traffic) to improve bandwidth utilization without proportionally increasing QP count; (b) reuses existing NCCL communicator QPs where possible rather than allocating fresh ones; (c) uses analytical calculation to determine the minimum number of QPs needed to saturate available bandwidth for a given topology configuration. The environment variable EP_OVERRIDE_RDMA_SL also helps by traffic-isolating EP flows from other NCCL collectives that share the same QPs.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Performance Engineering</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q5: How would you benchmark the performance of a collective communication library like DeepEP?</strong>
+            <p>Three-level benchmark approach: (1) Microbenchmark: isolate one dispatch or combine call with fixed batch size, measure wall-clock time across 100+ iterations (excluding warmup), compute bottleneck bandwidth = bytes_transferred / time. Compare against theoretical NIC bandwidth (90 GB/s for CX7). If you get 80%+ of theoretical, the kernel is well-optimized. (2) System benchmark: run a full MoE layer (dispatch + expert GEMMs + combine) and measure end-to-end latency. This reveals whether communication and computation truly overlap. Profile with Nsight Systems to visualize the timeline. (3) Production benchmark: run with realistic model configuration (DeepSeek-V3 settings: 8K tokens, hidden=7168, top-8, FP8 dispatch), measure tokens/second/GPU. Also measure SM occupancy — a library using 24 SMs for communication when 6 SMs suffice is wasting 18 SMs that could run compute. Report: peak bandwidth (GB/s), average latency (us), SM count, and overlap efficiency percentage.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q6: Explain the tradeoff between SM count and communication throughput in DeepEP.</strong>
+            <p>Communication kernels use SMs for: (1) packing tokens into send buffers, (2) FP8 quantization, (3) coordinating with the NIC via polling loops, and (4) writing completion signals. More SMs means faster token packing and more parallelism for multi-stream RDMA writes — up to a point. The bottleneck shifts: at low SM counts, the NIC is underutilized (the kernel cannot feed it fast enough). At high SM counts, the NIC is saturated, and extra SMs just idle or cause contention. V2 computes the crossover analytically: given NIC bandwidth B_NIC and token-packing throughput per SM T_SM, you need ceil(B_NIC / T_SM) SMs to saturate the NIC. For a CX7 at 90 GB/s with modern Hopper SMs packing at ~15 GB/s each, that is about 6-12 SMs. Every SM beyond that is wasted — and that waste directly costs compute throughput for the model&apos;s attention and expert layers.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Architecture &amp; Design</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q7: Why did DeepEP switch from NVSHMEM to NCCL Gin in V2?</strong>
+            <p>Four reasons: (1) Dependency weight: NVSHMEM requires a separate installation with its own build process, version constraints, and CUDA compatibility matrix. NCCL Gin is header-only — no build step, just include headers. (2) Communicator reuse: In a real training run, you already have NCCL communicators for all-reduce (data parallel gradients) and tensor parallel collectives. NVSHMEM cannot reuse these — it manages its own transport. Gin reuses your existing NCCL communicators, reducing memory overhead and setup time. (3) Performance: NVSHMEM&apos;s symmetric heap model adds constraints on memory layout that can conflict with PyTorch tensor allocation. Gin works with arbitrary registered buffers. (4) Ecosystem: NCCL is maintained by NVIDIA with wide support; NVSHMEM is less commonly used and has seen fewer updates in the multi-GPU space.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q8: How does handle caching work and what are the risks of using a stale handle?</strong>
+            <p>Handle caching: after the first decode step, you save the EPHandle returned by dispatch(). On subsequent steps, you pass it back as cached_handle. This skips: (a) the GPU-side histogram to count tokens per expert, (b) the CPU-side prefix sum to build buffer offsets, (c) any host-device sync to retrieve those counts. Risk: a stale handle means using the token routing from iteration N for iteration N+k. If the gating network produces different routing decisions, you send tokens to wrong experts. In practice, for autoregressive decode, the KV cache means the model state evolves slowly, and the router output changes very little step-to-step — so stale handles are usually safe. But for prefill (many new tokens at once) or if the input distribution shifts sharply, you must refresh the handle. DeepEP leaves this decision to the caller, which is the correct abstraction boundary: the library provides the mechanism, the model code decides the policy.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Debugging &amp; Ops</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q9: A dispatch call in production is occasionally 10x slower than expected. How do you diagnose it?</strong>
+            <p>Methodical approach: (1) Measure variance — is it random or correlated with specific ranks? Use EP_BUFFER_DEBUG=1 to get barrier timing data from the kernel. If one rank consistently arrives late, that rank is the bottleneck (either load imbalance or hardware issue). (2) Network level: check for congestion. Enable InfiniBand port counters monitoring. Look for excessive retransmissions, credit waits, or queue depth spikes. (3) Load imbalance: if some GPUs receive 10x more tokens than others (hot experts), their GEMM takes longer, delaying the combine phase. The dispatch itself is fast, but the combine blocks waiting for slow experts. Solution: expert capacity capping or load-aware routing. (4) PCIe saturation: on multi-NIC nodes, verify GPU-NIC PCIe affinity. A GPU sending over a NIC on the wrong PCIe root complex traverses PCIe bridges, halving bandwidth. (5) Power throttling: GPU frequency reduces under thermal stress. Profile with nvidia-smi dmon and look for reduced SM clock during the slow interval.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q10: How would you add a new collective operation (e.g., a butterfly all-reduce) to DeepEP&apos;s architecture?</strong>
+            <p>Following the existing pattern: (1) Write the CUDA kernel in csrc/elastic/ as a new .hpp file — implement the scatter/gather/reduction logic using the existing mbarrier and RDMA primitives from csrc/elastic/utils.hpp. (2) Add a PyBind11 binding in python_api.cpp that exposes the C++ function to Python, following the same signature pattern as dispatch_impl and combine_impl. (3) Add a Python method to ElasticBuffer in deep_ep/buffers/elastic.py that: validates inputs, checks buffer size, computes SM count analytically (or provide a calculator function), calls the C++ binding, and wraps the result in EventOverlap. (4) Add to the JIT compilation path so the new kernel is compiled at first use. (5) Add tests in tests/elastic/. The key design constraint: the new operation must work within the pre-registered buffer model — you cannot allocate new memory during a collective call without CPU involvement, which would break async operation.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Advanced Topics</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q11: What is the Engram feature in DeepEP and how does it achieve zero SM occupation?</strong>
+            <p>Engram is a remote KV cache fetch primitive: when a GPU needs KV tensors stored on another GPU (for cross-node attention or paged KV offloading), it uses Engram to pull them via RDMA. The "0 SM" claim means: unlike dispatch/combine which run CUDA kernels on SMs to orchestrate the transfer, Engram uses RDMA one-sided reads initiated directly by the NIC without any kernel running on the GPU. The source GPU registers its KV cache buffers at startup. The requesting GPU posts a work request to the NIC specifying source address, destination address, and size. The NIC DMA-reads from source GPU memory and DMA-writes to destination GPU memory — all transparent to both GPUs&apos; SMs. The only SM cost is polling for completion, which can be eliminated by using RDMA completion events. This is possible because Engram&apos;s access pattern is simpler than dispatch: there is no routing, no variable-size packing, no FP8 conversion — just bulk memory copy between known addresses.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q12: Given the V2 performance numbers, when would you choose EP=8 (intranode only) vs EP=64 (internode) for a production MoE deployment?</strong>
+            <p>Decision framework: (1) NVLink bandwidth (726 GB/s) vs RDMA bandwidth (90 GB/s) is an 8x ratio — meaning intranode EP is ~8x faster for the same data volume. If your model fits within one node (8-16 GPUs), prefer intranode EP. (2) But a larger EP domain means fewer tokens per expert per step — each expert receives 1/EP fraction of tokens. For training throughput with 8K token batches: EP=8 means each expert receives ~8K*topk/8 = 8K tokens, filling expert GEMM nicely. EP=64 means ~1K tokens per expert — potentially under-utilizing tensor cores. (3) For inference decode with batch_size=1: EP=8 already divides 1 token to 8 experts poorly; scaling to EP=64 makes it worse, not better. Decode at large EP requires batching many requests together to maintain tensor core utilization. (4) Practical trade-off: use EP=8 (intranode NVLink) for single-node inference serving and training with moderate batch sizes; scale to EP=64 only when model quality requires more experts than fit on one node and when batch sizes are large enough to keep GPUs busy despite the extra communication cost.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Final Quiz: Scenario-Based</h2>
+
+        <div class="quiz-container" id="quiz-module7">
+          <div class="quiz-question-block"
+               data-correct="option-b"
+               data-explanation-right="Exactly. Dispatch in decode is latency-bound not bandwidth-bound — you have 1 token per GPU per step, so there is not enough data to saturate the NIC anyway. The dominant cost is round-trip time. Setting up dedicated QPs with RDMA write with immediate (which skips the receiver-side polling overhead of normal RDMA writes) reduces latency at the cost of slightly lower maximum bandwidth — exactly the right tradeoff for decode."
+               data-explanation-wrong="Consider what matters during decode: you have 1 token per GPU. Bandwidth utilization will be low regardless. What metric directly controls time-to-next-token for the user?">
+            <h3 class="quiz-question">You are profiling a DeepSeek-V3 inference deployment. The model runs at 20 tok/s during decode. Nsight shows EP dispatch occupies 4ms per decode step (out of 50ms total). The NIC is only 8% utilized during dispatch. What is the most likely root cause and fix?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Not enough SMs allocated to communication — increase num_sms to saturate the NIC</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Normal-priority mode is used in decode — switch to low-latency mode which optimizes for round-trip time rather than bandwidth saturation</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>FP8 dispatch disabled — enable it to reduce bytes transferred and improve NIC utilization</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>EP domain too small — scale to more GPUs so each rank sends more tokens per step</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <div class="quiz-question-block"
+               data-correct="option-c"
+               data-explanation-right="Correct. The symptom is high variance on one rank. The most common cause in MoE is hot experts — certain experts receive disproportionately many tokens, taking much longer for GEMM, and the combine phase cannot start until all experts finish. This is load imbalance, not a hardware or network issue. The fix is expert load balancing (adding auxiliary losses to encourage balanced routing) or capacity factors (drop tokens beyond a per-expert limit, accept some degradation for better latency predictability)."
+               data-explanation-wrong="The key symptom is that one rank is consistently slow, not all ranks. What could make one expert GPU take much longer than others even if the network is healthy?">
+            <h3 class="quiz-question">You see in Nsight Systems that 7 of 8 GPUs complete their combine kernel in 2ms, but GPU 3 takes 18ms. Every step, it is the same GPU that lags. What is the most likely cause?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>GPU 3 has a hardware defect affecting its NIC connection</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>GPU 3 is running a different CUDA version than the other GPUs</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>GPU 3 holds hot experts that receive far more tokens than average, causing longer expert GEMM execution before combine can complete</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The handle cache on GPU 3 is stale and is routing tokens to wrong experts, causing retransmissions</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module7')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module7')">Try Again</button>
+        </div>
+
+        <div class="callout callout-accent animate-in" style="margin-top: var(--space-12)">
+          <div class="callout-icon">🎓</div>
+          <div class="callout-content">
+            <strong class="callout-title">Course Complete</strong>
+            <p>You have covered Expert Parallelism fundamentals, DeepEP&apos;s architecture, token dispatch internals, RDMA and NVLink mechanics, kernel path selection, real performance PRs, and 12 senior-engineer interview questions. The DeepEP codebase at github.com/deepseek-ai/DeepEP is the definitive reference — read csrc/elastic/dispatch.hpp and csrc/elastic/combine.hpp to go deeper on the kernel implementations.</p>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>

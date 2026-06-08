@@ -1,0 +1,201 @@
+<section class="module" id="module-1" style="background: var(--color-bg)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">01</span>
+      <h1 class="module-title">What is Expert Parallelism?</h1>
+      <p class="module-subtitle">Why modern AI models need to route tokens across dozens of GPUs — and why that is so hard to do fast.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The Problem: Too Many Experts, Not Enough GPU Memory</h2>
+        <p>
+          Imagine a hospital with 256 specialist doctors. When a patient (token) arrives,
+          a triage nurse (the router) sends them to the 8 most relevant specialists.
+          The genius of this design: only 8 doctors work at once, but you get access to 256
+          types of expertise. That is exactly how <span class="term" data-definition="Mixture of Experts: an AI architecture where each input token is routed to only a subset of the model's 'expert' sub-networks. This keeps compute constant even as model capacity scales massively.">MoE</span> models like DeepSeek-V3 work.
+        </p>
+        <p>
+          The catch: those 256 experts cannot fit on one GPU. In production,
+          each GPU holds a few experts. So when a token is routed to an expert on a
+          <em>different</em> GPU, you need to send it there — fast — over a network.
+          This is the all-to-all communication problem.
+        </p>
+
+        <div class="pattern-cards stagger-children animate-in">
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">🧠</div>
+            <h4 class="pattern-title">Dense Model</h4>
+            <p class="pattern-desc">Every token goes through every layer. Predictable, but compute scales with all parameters.</p>
+          </div>
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">⚡</div>
+            <h4 class="pattern-title">MoE Model</h4>
+            <p class="pattern-desc">Each token activates only top-K experts. Massive parameter count, constant compute per token.</p>
+          </div>
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-3)">
+            <div class="pattern-icon" style="background: var(--color-actor-3)">🌐</div>
+            <h4 class="pattern-title">Expert Parallelism</h4>
+            <p class="pattern-desc">Experts are sharded across GPUs. Tokens must be routed over the network to reach their assigned expert.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The All-to-All Communication Pattern</h2>
+        <p>
+          In a standard GPU cluster, the
+          <span class="term" data-definition="All-to-all: a collective communication operation where every GPU sends a different message to every other GPU simultaneously. Unlike broadcast (one-to-many) or reduce (many-to-one), all-to-all is the most bandwidth-intensive collective operation.">all-to-all</span>
+          pattern is the most demanding collective operation. Every GPU simultaneously
+          sends tokens to every other GPU, then receives tokens from every other GPU.
+        </p>
+        <p>
+          Think of it like a post office where every branch must simultaneously exchange packages with every other branch across the country — at the same moment. The network becomes the bottleneck.
+        </p>
+
+        <div class="flow-animation" data-steps='[
+          {"highlight":"flow-actor-1","label":"GPU 0 has 8K tokens. Router decides which experts each token needs."},
+          {"highlight":"flow-actor-1","label":"GPU 0 sorts tokens by destination: some stay local, others must travel.","packet":true,"from":"actor-1","to":"actor-2"},
+          {"highlight":"flow-actor-2","label":"GPU 1 receives tokens destined for its experts. Simultaneously sends its own.","packet":true,"from":"actor-2","to":"actor-3"},
+          {"highlight":"flow-actor-3","label":"GPU 2 receives tokens, runs GEMM computation on its expert layers."},
+          {"highlight":"flow-actor-2","label":"Results flow back: each GPU combines expert outputs and returns them to origin GPUs.","packet":true,"from":"actor-3","to":"actor-2"},
+          {"highlight":"flow-actor-1","label":"GPU 0 reassembles all expert outputs and continues forward pass.","packet":true,"from":"actor-2","to":"actor-1"}
+        ]'>
+          <div class="flow-actors">
+            <div class="flow-actor" id="flow-actor-1">
+              <div class="flow-actor-icon">G0</div>
+              <span>GPU 0<br>Router</span>
+            </div>
+            <div class="flow-actor" id="flow-actor-2">
+              <div class="flow-actor-icon">G1</div>
+              <span>GPU 1<br>Expert 3,4</span>
+            </div>
+            <div class="flow-actor" id="flow-actor-3">
+              <div class="flow-actor-icon">G2</div>
+              <span>GPU 2<br>Expert 5,6</span>
+            </div>
+          </div>
+          <div class="flow-packet" id="flow-packet"></div>
+          <div class="flow-step-label" id="flow-label">Click "Next Step" to trace a token through EP dispatch</div>
+          <div class="flow-controls">
+            <button class="btn flow-next-btn">Next Step</button>
+            <button class="btn flow-reset-btn">Restart</button>
+            <span class="flow-progress"></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Why Existing Tools Were Not Enough</h2>
+        <p>
+          Before DeepEP, teams used
+          <span class="term" data-definition="NCCL: NVIDIA Collective Communications Library. The standard library for GPU-to-GPU communication. Excellent for dense collectives like all-reduce used in data parallelism, but not optimized for the irregular, variable-size token routing patterns in MoE.">NCCL</span>
+          for all collective operations. NCCL is brilliant for dense all-reduce
+          (used in data-parallel training), but MoE dispatch has different characteristics:
+        </p>
+
+        <div class="icon-rows animate-in">
+          <div class="icon-row">
+            <div class="icon-circle" style="background: var(--color-actor-1)">🔀</div>
+            <div>
+              <strong>Variable message sizes</strong>
+              <p>Different experts receive different numbers of tokens per batch. NCCL assumes uniform sizes.</p>
+            </div>
+          </div>
+          <div class="icon-row">
+            <div class="icon-circle" style="background: var(--color-actor-2)">⏱️</div>
+            <div>
+              <strong>Latency critical for decoding</strong>
+              <p>During inference decoding, each step generates 1 token. Communication must complete in microseconds, not milliseconds.</p>
+            </div>
+          </div>
+          <div class="icon-row">
+            <div class="icon-circle" style="background: var(--color-actor-3)">🔢</div>
+            <div>
+              <strong>FP8 precision</strong>
+              <p>MoE models dispatch tokens in FP8 to save bandwidth, but recombine in BF16. This quantization/dequantization must happen during transfer.</p>
+            </div>
+          </div>
+          <div class="icon-row">
+            <div class="icon-circle" style="background: var(--color-actor-4)">💾</div>
+            <div>
+              <strong>SM occupation cost</strong>
+              <p>Traditional communication kernels occupy streaming multiprocessors that could run computation. DeepEP V2 reduced SM usage by 4x versus V1.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: Why can&apos;t you just use NCCL all-to-all for MoE dispatch?</strong>
+            <p>NCCL&apos;s all-to-all assumes each rank sends an equal-sized chunk to every other rank. But in MoE, the router sends a variable number of tokens to each expert — rank 0 might send 500 tokens to rank 2 and 3 tokens to rank 7. This irregular pattern requires custom scatter/gather logic, FP8 quantization on the fly, and latency-optimized paths for decode vs throughput-optimized paths for prefill. NCCL cannot express this without expensive workarounds.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 1 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module1">
+          <div class="quiz-question-block"
+               data-correct="option-c"
+               data-explanation-right="Right — in MoE, only top-K experts activate per token, keeping FLOPs constant while the model has massive parameter count. The all-to-all communication cost is the price you pay for this efficiency."
+               data-explanation-wrong="Not quite. Dense models activate all parameters; sparse MoE activates only a subset. The all-to-all pattern arises because tokens must travel to GPUs that hold their assigned experts.">
+            <h3 class="quiz-question">Your team is designing a 1-trillion-parameter model that must fit inference cost budgets. A colleague suggests MoE over a dense architecture. What is the key communication tradeoff they need to plan for?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>All-reduce across all ranks becomes more expensive because there are more parameters</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Data parallelism requires synchronized gradient updates across all experts simultaneously</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Each forward pass requires all-to-all token routing across expert-parallel GPUs, adding communication latency per MoE layer</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Attention heads must be synchronized across GPUs before expert routing can begin</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <div class="quiz-question-block"
+               data-correct="option-b"
+               data-explanation-right="Exactly. During prefill, you process hundreds or thousands of tokens at once, so you want maximum throughput — you can tolerate some latency as long as bandwidth is high. During decode, you generate one token at a time and the user is waiting, so each all-to-all round trip must complete as fast as possible."
+               data-explanation-wrong="Think about what changes between prefill and decode: the batch size. During prefill you have many tokens, during decode you have one. What does that imply about which resource (bandwidth vs latency) matters more in each case?">
+            <h3 class="quiz-question">During inference, a model does prefill (processing the prompt) then decode (generating tokens one by one). Why would you want two different EP kernel paths for these two phases?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Prefill uses FP8, decode uses BF16, requiring different quantization paths</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Prefill is throughput-bound (many tokens, maximize bandwidth), decode is latency-bound (one token, minimize round-trip time)</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Prefill runs on intranode links, decode runs on internode RDMA</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>They need different paths because decode requires backward passes through the MoE layer</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module1')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module1')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>

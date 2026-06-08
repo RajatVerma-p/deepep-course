@@ -1,0 +1,242 @@
+<section class="module" id="module-3" style="background: var(--color-bg)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">03</span>
+      <h1 class="module-title">Token Dispatch Deep Dive</h1>
+      <p class="module-subtitle">What actually happens inside a dispatch call — from routing decisions to packed GPU memory writes.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The Dispatch / Combine Duality</h2>
+        <p>
+          Every MoE forward pass has two EP communication steps that are mathematical inverses of each other.
+          Think of them like a postal system: dispatch is sending letters to recipients, combine is the recipients
+          summarizing and mailing one reply back.
+        </p>
+
+        <div class="flow-steps animate-in">
+          <div class="flow-step">
+            <div class="flow-step-num">1</div>
+            <p>Router scores all experts per token</p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-num">2</div>
+            <p>DISPATCH: send tokens to assigned expert GPUs</p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-num">3</div>
+            <p>Each GPU runs GEMM on received tokens</p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-num">4</div>
+            <p>COMBINE: send results back to origin GPUs</p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-num">5</div>
+            <p>Weighted sum of all expert outputs</p>
+          </div>
+        </div>
+
+        <p>
+          Critically, the backward pass is the forward pass run backwards:
+          the backward of combine is a dispatch, and the backward of dispatch is a combine.
+          DeepEP handles this elegantly with the same kernels.
+        </p>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: During training backward pass, what EP communication operations run and in what order?</strong>
+            <p>During the backward pass, you reverse the forward operations. The backward of combine_forward is combine_backward — which is actually a dispatch (you are scattering gradients back to the expert GPUs). The backward of dispatch_forward is dispatch_backward — which is actually a combine (you are reducing gradients from expert GPUs back to their origin). DeepEP expresses this in code: combine_backward calls _buffer.dispatch() and dispatch_backward calls _buffer.combine(). The same kernels handle both directions; the asymmetry is just in which tensor flows which way.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Inside dispatch(): Step by Step</h2>
+
+        <div class="step-cards animate-in">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <strong>Build the routing metadata</strong>
+              <p>Given topk_idx (shape: [num_tokens, top_k]), compute how many tokens each expert will receive. This is a histogram operation on GPU. Store as psum_num_recv_tokens_per_expert.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <strong>Pack tokens into contiguous send buffers</strong>
+              <p>Tokens destined for rank N are packed together. If FP8 dispatch is enabled, each token is quantized from BF16 to FP8 + a per-token scale factor during this packing.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <strong>Initiate RDMA/NVLink transfers</strong>
+              <p>The Gin backend initiates one-sided RDMA write operations. Each GPU writes directly into the pre-registered receive buffer of the remote GPU. No acknowledgment needed — it is fire-and-forget at the network level.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">4</div>
+            <div class="step-body">
+              <strong>Signal completion via mbarrier</strong>
+              <p>Once all tokens for a remote rank are written, a memory barrier signal is written to the receiver. The receive-side kernel polls this barrier to know when data is available without CPU involvement.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">5</div>
+            <div class="step-body">
+              <strong>Return EPHandle + EventOverlap</strong>
+              <p>The handle stores all routing metadata (needed for combine). The event lets you overlap computation while communication finishes on the comm stream.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The EPHandle: A Routing Map You Can Cache</h2>
+        <p>
+          The
+          <span class="term" data-definition="EPHandle: a Python object returned by dispatch() that contains all the routing metadata — which tokens went where, how many each expert received, the buffer slot indices. You pass it to combine() so it knows how to reverse the routing. You can also cache it for decode to avoid CPU synchronization on repeated iterations.">EPHandle</span>
+          is one of DeepEP&apos;s cleverest features. During inference decode, the same tokens are processed
+          in a loop with the same routing decisions (the router output barely changes between iterations).
+          Caching the handle means you skip the layout computation entirely.
+        </p>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">CODE</span>
+            <pre><code>
+<span class="code-keyword">if</span> cached_handle <span class="code-keyword">is not None</span>:
+    recv_x, _, _, handle, event = _buffer.<span class="code-function">dispatch</span>(
+        x,
+        <span class="code-property">handle</span>=cached_handle,
+        <span class="code-property">num_sms</span>=_num_comm_sms,
+        <span class="code-property">async_with_compute_stream</span>=<span class="code-keyword">True</span>,
+    )
+    <span class="code-keyword">return</span> recv_x, cached_handle.topk_idx, <span class="code-keyword">None</span>, handle, event
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">If we already know the routing from last time...</p>
+              <p class="tl">Dispatch tokens using the cached layout</p>
+              <p class="tl">Pass the cached handle — skip the histogram computation</p>
+              <p class="tl">Use our pre-calculated SM count</p>
+              <p class="tl">Start communication, let compute overlap on main stream</p>
+              <p class="tl">Close the dispatch call</p>
+              <p class="tl">Return: received tokens, OLD routing decisions (no CPU sync needed), None for weights, new handle, sync event</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: What CPU synchronization does the handle-caching pattern avoid, and why does that matter for decode latency?</strong>
+            <p>Without caching, every decode step requires a CPU-GPU sync to read out "how many tokens did each rank receive?" — needed to set up the combine buffers. This sync stalls the GPU pipeline while the CPU waits for a device-to-host memory copy. In decode, where each step takes only milliseconds, a single CPU sync can add 10-100 microseconds of bubble time. With a cached handle, the token counts are already known from the previous step, so the GPU can start the combine kernel immediately without waiting for the CPU to compute anything.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">FP8 Dispatch: Bandwidth Optimization</h2>
+        <p>
+          Sending tokens in
+          <span class="term" data-definition="FP8: an 8-bit floating point format. Compared to BF16 (16-bit), FP8 uses half the bandwidth but has lower precision. DeepEP dispatches in FP8 to maximize throughput — the RDMA NIC bandwidth is the bottleneck, so halving the bytes sent nearly doubles effective throughput.">FP8</span>
+          instead of
+          <span class="term" data-definition="BF16: Brain Float 16 — a 16-bit floating point format used widely in AI workloads. It has the same exponent range as FP32 but with a shorter mantissa. Most GPU matrix operations run in BF16. DeepEP receives token output in BF16 for combine.">BF16</span>
+          is a key throughput optimization. The dispatch kernel quantizes on the fly:
+        </p>
+
+        <div class="pattern-cards animate-in">
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">📏</div>
+            <h4 class="pattern-title">Per-token Scaling</h4>
+            <p class="pattern-desc">Each token gets its own scale factor = max(abs(token)) / 448. This preserves dynamic range per-token, minimizing quantization error.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">📦</div>
+            <h4 class="pattern-title">Packed Transfer</h4>
+            <p class="pattern-desc">The FP8 data and float scale are sent together in the RDMA write. Receiver unpacks back to BF16 before the expert GEMM kernel runs.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-3)">
+            <div class="pattern-icon" style="background: var(--color-actor-3)">2x</div>
+            <h4 class="pattern-title">~2x Bandwidth Gain</h4>
+            <p class="pattern-desc">BF16 is 2 bytes/element; FP8 is 1 byte/element. On a CX7 NIC at ~90 GB/s peak, FP8 lets you move twice as many tokens in the same time window.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 3 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module3">
+          <div class="quiz-question-block"
+               data-correct="option-c"
+               data-explanation-right="Spot on. The handle stores token-count-per-expert metadata. Without it, combine would not know how many tokens to collect from each rank or where in the receive buffer each expert slot starts. The handle is the map that lets combine reverse exactly what dispatch did."
+               data-explanation-wrong="Think about what information combine needs that dispatch computed: specifically, how many tokens ended up at each expert, and what were their buffer slot indices. Without that, how would combine know what to collect?">
+            <h3 class="quiz-question">A new engineer removes the EPHandle from the combine() call to simplify the code. What breaks, and why?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The FP8 scale factors cannot be retrieved, causing numerical corruption</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The NCCL communicator loses track of which ranks participated in dispatch</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Combine cannot reconstruct the per-expert token counts or buffer slot indices needed to know which received tokens belong to which origin rank</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The SM count used in dispatch cannot be reused, causing a recomputation hang</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <div class="quiz-question-block"
+               data-correct="option-a"
+               data-explanation-right="Yes. FP8 quantization reduces token size by 2x, nearly doubling effective bandwidth on the NIC-bottlenecked RDMA path. But on NVLink (which is much faster), bandwidth is not the bottleneck — latency is. The FP8 quantization/dequantization overhead can outweigh the bandwidth savings in that regime."
+               data-explanation-wrong="Consider what FP8 saves (bytes on the wire) vs what it costs (compute to quantize/dequantize). On which path is bandwidth the binding constraint?">
+            <h3 class="quiz-question">FP8 dispatch is most beneficial in which scenario?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Internode RDMA transfers where NIC bandwidth is the bottleneck and token payloads are large</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Intranode NVLink transfers where every microsecond of latency matters</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Decode mode where each step sends exactly one token per rank</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Training backward pass where numerical precision is most critical</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module3')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module3')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>

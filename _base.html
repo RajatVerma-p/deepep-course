@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DeepEP: Expert Parallelism Internals</title>
+
+  <!-- Google Fonts: Bricolage Grotesque · DM Sans · JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,700;12..96,800&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400;1,9..40,500&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="styles.css">
+
+  <!-- Teal/Cyan palette — GPU/systems course -->
+  <style>
+    :root {
+      --color-accent:       #0E9AA7;
+      --color-accent-hover: #0A7A85;
+      --color-accent-light: #E0F5F7;
+      --color-accent-muted: #4DB8C4;
+    }
+    /* Override actor colors for GPU/systems theme */
+    :root {
+      --color-actor-1: #0E9AA7;
+      --color-actor-2: #7B6DAA;
+      --color-actor-3: #D4A843;
+      --color-actor-4: #2D8B55;
+      --color-actor-5: #C93B3B;
+    }
+    /* Atmospheric background tinted teal */
+    body {
+      background-image: radial-gradient(
+        ellipse at 20% 50%,
+        rgba(14, 154, 167, 0.04) 0%,
+        transparent 50%
+      );
+    }
+    /* Flow actor active state matches teal accent */
+    .flow-actor.active .flow-actor-icon {
+      border-color: var(--color-accent);
+      background: var(--color-accent-light);
+      box-shadow: 0 0 0 3px var(--color-accent-light), 0 0 20px rgba(14,154,167,0.2);
+    }
+    .flow-packet {
+      background: var(--color-accent);
+      box-shadow: 0 0 8px rgba(14,154,167,0.6);
+    }
+    /* Interview Q&A callout */
+    .callout-insight {
+      background: linear-gradient(135deg, #E0F5F7 0%, #F0FAFB 100%);
+      border-color: var(--color-accent);
+    }
+    .callout-insight .callout-title { color: var(--color-accent); }
+    /* Performance callout */
+    .callout-perf {
+      background: linear-gradient(135deg, #FDF5E0 0%, #FFFBF0 100%);
+      border-color: #D4A843;
+      border-left: 4px solid #D4A843;
+    }
+    .callout-perf .callout-title { color: #B8900E; }
+  </style>
+
+  <script src="main.js" defer></script>
+</head>
+<body>
+
+  <nav class="nav" id="nav">
+    <div class="progress-bar" id="progress-bar" role="progressbar" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100"></div>
+    <div class="nav-inner">
+      <span class="nav-title">DeepEP: Expert Parallelism Internals</span>
+      <div class="nav-dots" id="nav-dots" role="tablist">
+        <button class="nav-dot" data-target="module-1" data-tooltip="What is Expert Parallelism?" role="tab" aria-label="Module 1: What is Expert Parallelism?"></button>
+        <button class="nav-dot" data-target="module-2" data-tooltip="DeepEP Architecture" role="tab" aria-label="Module 2: DeepEP Architecture"></button>
+        <button class="nav-dot" data-target="module-3" data-tooltip="Token Dispatch Deep Dive" role="tab" aria-label="Module 3: Token Dispatch Deep Dive"></button>
+        <button class="nav-dot" data-target="module-4" data-tooltip="RDMA and NVLink" role="tab" aria-label="Module 4: RDMA and NVLink"></button>
+        <button class="nav-dot" data-target="module-5" data-tooltip="Low-Latency vs Normal Priority" role="tab" aria-label="Module 5: Low-Latency vs Normal Priority"></button>
+        <button class="nav-dot" data-target="module-6" data-tooltip="Performance PRs" role="tab" aria-label="Module 6: Performance PRs"></button>
+        <button class="nav-dot" data-target="module-7" data-tooltip="Interview Prep" role="tab" aria-label="Module 7: Interview Prep"></button>
+      </div>
+    </div>
+  </nav>
+
+  <main id="main">
+    <!-- modules/*.html content is assembled here by build.sh -->

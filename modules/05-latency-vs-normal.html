@@ -1,0 +1,206 @@
+<section class="module" id="module-5" style="background: var(--color-bg)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">05</span>
+      <h1 class="module-title">Low-Latency vs Normal Priority</h1>
+      <p class="module-subtitle">Two kernel paths optimized for completely different goals — and how to pick the right one for your workload.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">One Buffer, Two Modes</h2>
+        <p>
+          DeepEP V2&apos;s ElasticBuffer exposes a unified API, but underneath, the dispatch kernel
+          takes one of two completely different paths depending on your workload.
+          Think of it like an airport with two terminals: domestic (short, fast, high frequency)
+          and international (longer, more cargo, optimized for throughput).
+        </p>
+
+        <div class="pattern-cards animate-in">
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">⚡</div>
+            <h4 class="pattern-title">Low-Latency Mode</h4>
+            <p class="pattern-desc">Designed for inference decode. Each step sends 1 token per GPU. Goal: minimize time-to-first-result. Uses low-latency RDMA protocol. Typical: ~40-60 microseconds round trip.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">📦</div>
+            <h4 class="pattern-title">Normal Priority (High Throughput)</h4>
+            <p class="pattern-desc">Designed for prefill and training. Thousands of tokens per batch. Goal: maximize GB/s of token data moved. Saturates NIC bandwidth. Higher single-call latency, but better tokens/second overall.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Why Latency and Throughput Require Different Algorithms</h2>
+        <p>
+          The fundamental tension: techniques that maximize bandwidth
+          <em>hurt</em> latency, and vice versa. This is not a DeepEP limitation — it is physics.
+        </p>
+
+        <div class="step-cards animate-in">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <strong>Batching improves throughput</strong>
+              <p>Sending 1000 tokens as one big RDMA write is more efficient than 1000 individual writes. But if you only have 1 token, you cannot batch — you must send it immediately, paying per-message overhead.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <strong>Pipeline depth helps throughput, hurts latency</strong>
+              <p>High-throughput kernels use deep pipelines: start unpacking the next batch while the current one is being processed. Pipeline fill time adds latency for small batches.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <strong>RDMA atomic operations add RTT latency</strong>
+              <p>Standard RDMA dispatch uses atomic operations to synchronize — each requires a round-trip acknowledgment. The low-latency path avoids these extra RTTs using alternative synchronization.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: The V2 README says "0 SM RDMA low-latency EP is no longer supported" — why was it removed, and what replaced it?</strong>
+            <p>In V1, the low-latency RDMA mode used NVSHMEM, which provided a zero-SM path by having the NIC do all the work via one-sided operations. However, NVSHMEM is heavyweight to install and manage. In V2, DeepEP switched to the NCCL Gin backend which is header-only and lightweight — but the Gin-based implementation requires some SM occupation for coordination. The trade-off was: slightly more SM usage (now 4-6 for normal mode vs 24 in V1), but a dramatically simpler dependency story and better overall performance. The 0-SM goal was achieved for Engram, PP, and CP operations using different mechanisms (RDMA and Copy Engine respectively).</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The LL Dispatch Layered Algorithm (PR #500)</h2>
+        <p>
+          A key community contribution shows how even the low-latency path can be optimized.
+          The original LL dispatch sent tokens directly over RDMA to their final destination GPU.
+          The problem: in a multi-node setup, many tokens go to GPUs on the same "orbit" (same slot index across nodes)
+          as an intermediate hop — sending directly bypasses a much faster local shortcut.
+        </p>
+
+        <div class="callout callout-perf animate-in">
+          <div class="callout-icon">📈</div>
+          <div class="callout-content">
+            <strong class="callout-title">PR #500: LL Dispatch Layered Algorithm — The Key Insight</strong>
+            <p>Original: GPU 0 on node 0 sends token directly to GPU 5 on node 2 via RDMA. Problem: that same RDMA link carries many similar direct messages — it is the bottleneck. Optimization: GPU 0 sends to GPU 0 on node 2 via RDMA (same-orbit), then GPU 0 on node 2 forwards to GPU 5 on node 2 via NVLink (very fast). Total RDMA traffic drops by up to ~8x in an EP=64 (8 GPUs/node, 8 nodes) deployment. This "two-hop with NVLink shortcut" pattern matches what the normal-priority mode already used — the PR brought it to the LL path.</p>
+          </div>
+        </div>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">ENVIRONMENT VARIABLE</span>
+            <pre><code>
+<span class="code-comment"># To disable the layered algo (v1 behavior):</span>
+<span class="code-property">DEEPEP_DISABLE_LL_DISPATCH_OPT</span>=<span class="code-number">1</span>
+
+<span class="code-comment"># This feature conflicts with fault-tolerant EP</span>
+<span class="code-comment"># (elasticity support, PR #370). Cannot use both.</span>
+<span class="code-comment"># Enabled by default — most users want this.</span>
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">This env var lets you opt out of the optimization</p>
+              <p class="tl">Set to 1 to go back to direct RDMA sends</p>
+              <p class="tl">Important compatibility note:</p>
+              <p class="tl">The layered routing assumes static cluster membership</p>
+              <p class="tl">If you use dynamic EP (nodes can fail and be removed), disable this</p>
+              <p class="tl">For stable production deployments, keep it enabled — it is faster</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Communication-Computation Overlap</h2>
+        <p>
+          One of DeepEP&apos;s biggest performance wins is the ability to overlap communication with computation.
+          Think of a chef who starts washing dishes while the pasta is boiling — the wall clock time
+          is less than doing them sequentially.
+        </p>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">CODE</span>
+            <pre><code>
+<span class="code-comment"># Dispatch starts on comm stream (async)</span>
+recv_x, idx, wts, handle, event = <span class="code-function">dispatch_forward</span>(
+    x, topk_idx, topk_weights, ...)
+
+<span class="code-comment"># While communication is in-flight,</span>
+<span class="code-comment"># run computation on the compute stream:</span>
+local_output = <span class="code-function">run_local_experts</span>(local_tokens)
+
+<span class="code-comment"># Now synchronize: wait for remote tokens</span>
+event.<span class="code-function">current_stream_wait</span>()
+
+<span class="code-comment"># Safe to use recv_x now</span>
+remote_output = <span class="code-function">run_remote_experts</span>(recv_x)
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">Start sending tokens to remote GPUs (non-blocking)</p>
+              <p class="tl">This runs on a separate communication CUDA stream</p>
+              <p class="tl">Returns immediately with a future (event) to check later</p>
+              <p class="tl">While the network is busy transferring...</p>
+              <p class="tl">...run GEMM on local expert tokens</p>
+              <p class="tl">This overlaps with network transfer — free compute!</p>
+              <p class="tl">Now block until the communication stream finishes</p>
+              <p class="tl">If local GEMM took longer than transfer: zero wait time here</p>
+              <p class="tl">Now remote tokens have arrived and are safe to use</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: What determines whether overlap actually hides communication latency? How do you measure if it is working?</strong>
+            <p>Overlap works when the computation side takes at least as long as the communication side. If your local expert GEMM takes 500 microseconds and the RDMA dispatch takes 300 microseconds, you get 300 microseconds "for free." You can measure this with NVIDIA Nsight Systems: look at the timeline and verify that the GPU compute kernels and the NIC DMA operations overlap in time. If you see the GPU idle after dispatch() and before event.current_stream_wait(), your computation is not filling the communication gap — increase local batch size, add more computation, or accept the overlap is not achievable for that workload.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 5 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module5">
+          <div class="quiz-question-block"
+               data-correct="option-b"
+               data-explanation-right="Exactly. During decode, the user is waiting for each token, so minimizing per-step latency matters more than maximizing bandwidth. You only have 1 token per GPU per step, so batching is not possible anyway. The low-latency path is designed for this: minimize round-trip time, even at the cost of slightly less bandwidth efficiency."
+               data-explanation-wrong="Think about what the user experiences in decode mode. Each generated token requires one EP round trip. What metric directly controls the time between tokens the user sees appear?">
+            <h3 class="quiz-question">You are building an inference server for a chatbot. During decode (token generation), which EP mode should you use and why?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Normal priority — it uses better batching and achieves higher token throughput overall</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Low-latency — minimize per-step round-trip time so the user sees tokens appear as fast as possible</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Either mode — they are equivalent when batch size is 1</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Low-latency only for internode, normal priority for intranode</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module5')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module5')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>

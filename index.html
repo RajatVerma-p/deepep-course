@@ -1,0 +1,1571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DeepEP: Expert Parallelism Internals</title>
+
+  <!-- Google Fonts: Bricolage Grotesque · DM Sans · JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,700;12..96,800&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400;1,9..40,500&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="styles.css">
+
+  <!-- Teal/Cyan palette — GPU/systems course -->
+  <style>
+    :root {
+      --color-accent:       #0E9AA7;
+      --color-accent-hover: #0A7A85;
+      --color-accent-light: #E0F5F7;
+      --color-accent-muted: #4DB8C4;
+    }
+    /* Override actor colors for GPU/systems theme */
+    :root {
+      --color-actor-1: #0E9AA7;
+      --color-actor-2: #7B6DAA;
+      --color-actor-3: #D4A843;
+      --color-actor-4: #2D8B55;
+      --color-actor-5: #C93B3B;
+    }
+    /* Atmospheric background tinted teal */
+    body {
+      background-image: radial-gradient(
+        ellipse at 20% 50%,
+        rgba(14, 154, 167, 0.04) 0%,
+        transparent 50%
+      );
+    }
+    /* Flow actor active state matches teal accent */
+    .flow-actor.active .flow-actor-icon {
+      border-color: var(--color-accent);
+      background: var(--color-accent-light);
+      box-shadow: 0 0 0 3px var(--color-accent-light), 0 0 20px rgba(14,154,167,0.2);
+    }
+    .flow-packet {
+      background: var(--color-accent);
+      box-shadow: 0 0 8px rgba(14,154,167,0.6);
+    }
+    /* Interview Q&A callout */
+    .callout-insight {
+      background: linear-gradient(135deg, #E0F5F7 0%, #F0FAFB 100%);
+      border-color: var(--color-accent);
+    }
+    .callout-insight .callout-title { color: var(--color-accent); }
+    /* Performance callout */
+    .callout-perf {
+      background: linear-gradient(135deg, #FDF5E0 0%, #FFFBF0 100%);
+      border-color: #D4A843;
+      border-left: 4px solid #D4A843;
+    }
+    .callout-perf .callout-title { color: #B8900E; }
+  </style>
+
+  <script src="main.js" defer></script>
+</head>
+<body>
+
+  <nav class="nav" id="nav">
+    <div class="progress-bar" id="progress-bar" role="progressbar" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100"></div>
+    <div class="nav-inner">
+      <span class="nav-title">DeepEP: Expert Parallelism Internals</span>
+      <div class="nav-dots" id="nav-dots" role="tablist">
+        <button class="nav-dot" data-target="module-1" data-tooltip="What is Expert Parallelism?" role="tab" aria-label="Module 1: What is Expert Parallelism?"></button>
+        <button class="nav-dot" data-target="module-2" data-tooltip="DeepEP Architecture" role="tab" aria-label="Module 2: DeepEP Architecture"></button>
+        <button class="nav-dot" data-target="module-3" data-tooltip="Token Dispatch Deep Dive" role="tab" aria-label="Module 3: Token Dispatch Deep Dive"></button>
+        <button class="nav-dot" data-target="module-4" data-tooltip="RDMA and NVLink" role="tab" aria-label="Module 4: RDMA and NVLink"></button>
+        <button class="nav-dot" data-target="module-5" data-tooltip="Low-Latency vs Normal Priority" role="tab" aria-label="Module 5: Low-Latency vs Normal Priority"></button>
+        <button class="nav-dot" data-target="module-6" data-tooltip="Performance PRs" role="tab" aria-label="Module 6: Performance PRs"></button>
+        <button class="nav-dot" data-target="module-7" data-tooltip="Interview Prep" role="tab" aria-label="Module 7: Interview Prep"></button>
+      </div>
+    </div>
+  </nav>
+
+  <main id="main">
+    <!-- modules/*.html content is assembled here by build.sh -->
+<section class="module" id="module-1" style="background: var(--color-bg)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">01</span>
+      <h1 class="module-title">What is Expert Parallelism?</h1>
+      <p class="module-subtitle">Why modern AI models need to route tokens across dozens of GPUs — and why that is so hard to do fast.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The Problem: Too Many Experts, Not Enough GPU Memory</h2>
+        <p>
+          Imagine a hospital with 256 specialist doctors. When a patient (token) arrives,
+          a triage nurse (the router) sends them to the 8 most relevant specialists.
+          The genius of this design: only 8 doctors work at once, but you get access to 256
+          types of expertise. That is exactly how <span class="term" data-definition="Mixture of Experts: an AI architecture where each input token is routed to only a subset of the model's 'expert' sub-networks. This keeps compute constant even as model capacity scales massively.">MoE</span> models like DeepSeek-V3 work.
+        </p>
+        <p>
+          The catch: those 256 experts cannot fit on one GPU. In production,
+          each GPU holds a few experts. So when a token is routed to an expert on a
+          <em>different</em> GPU, you need to send it there — fast — over a network.
+          This is the all-to-all communication problem.
+        </p>
+
+        <div class="pattern-cards stagger-children animate-in">
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">🧠</div>
+            <h4 class="pattern-title">Dense Model</h4>
+            <p class="pattern-desc">Every token goes through every layer. Predictable, but compute scales with all parameters.</p>
+          </div>
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">⚡</div>
+            <h4 class="pattern-title">MoE Model</h4>
+            <p class="pattern-desc">Each token activates only top-K experts. Massive parameter count, constant compute per token.</p>
+          </div>
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-3)">
+            <div class="pattern-icon" style="background: var(--color-actor-3)">🌐</div>
+            <h4 class="pattern-title">Expert Parallelism</h4>
+            <p class="pattern-desc">Experts are sharded across GPUs. Tokens must be routed over the network to reach their assigned expert.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The All-to-All Communication Pattern</h2>
+        <p>
+          In a standard GPU cluster, the
+          <span class="term" data-definition="All-to-all: a collective communication operation where every GPU sends a different message to every other GPU simultaneously. Unlike broadcast (one-to-many) or reduce (many-to-one), all-to-all is the most bandwidth-intensive collective operation.">all-to-all</span>
+          pattern is the most demanding collective operation. Every GPU simultaneously
+          sends tokens to every other GPU, then receives tokens from every other GPU.
+        </p>
+        <p>
+          Think of it like a post office where every branch must simultaneously exchange packages with every other branch across the country — at the same moment. The network becomes the bottleneck.
+        </p>
+
+        <div class="flow-animation" data-steps='[
+          {"highlight":"flow-actor-1","label":"GPU 0 has 8K tokens. Router decides which experts each token needs."},
+          {"highlight":"flow-actor-1","label":"GPU 0 sorts tokens by destination: some stay local, others must travel.","packet":true,"from":"actor-1","to":"actor-2"},
+          {"highlight":"flow-actor-2","label":"GPU 1 receives tokens destined for its experts. Simultaneously sends its own.","packet":true,"from":"actor-2","to":"actor-3"},
+          {"highlight":"flow-actor-3","label":"GPU 2 receives tokens, runs GEMM computation on its expert layers."},
+          {"highlight":"flow-actor-2","label":"Results flow back: each GPU combines expert outputs and returns them to origin GPUs.","packet":true,"from":"actor-3","to":"actor-2"},
+          {"highlight":"flow-actor-1","label":"GPU 0 reassembles all expert outputs and continues forward pass.","packet":true,"from":"actor-2","to":"actor-1"}
+        ]'>
+          <div class="flow-actors">
+            <div class="flow-actor" id="flow-actor-1">
+              <div class="flow-actor-icon">G0</div>
+              <span>GPU 0<br>Router</span>
+            </div>
+            <div class="flow-actor" id="flow-actor-2">
+              <div class="flow-actor-icon">G1</div>
+              <span>GPU 1<br>Expert 3,4</span>
+            </div>
+            <div class="flow-actor" id="flow-actor-3">
+              <div class="flow-actor-icon">G2</div>
+              <span>GPU 2<br>Expert 5,6</span>
+            </div>
+          </div>
+          <div class="flow-packet" id="flow-packet"></div>
+          <div class="flow-step-label" id="flow-label">Click "Next Step" to trace a token through EP dispatch</div>
+          <div class="flow-controls">
+            <button class="btn flow-next-btn">Next Step</button>
+            <button class="btn flow-reset-btn">Restart</button>
+            <span class="flow-progress"></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Why Existing Tools Were Not Enough</h2>
+        <p>
+          Before DeepEP, teams used
+          <span class="term" data-definition="NCCL: NVIDIA Collective Communications Library. The standard library for GPU-to-GPU communication. Excellent for dense collectives like all-reduce used in data parallelism, but not optimized for the irregular, variable-size token routing patterns in MoE.">NCCL</span>
+          for all collective operations. NCCL is brilliant for dense all-reduce
+          (used in data-parallel training), but MoE dispatch has different characteristics:
+        </p>
+
+        <div class="icon-rows animate-in">
+          <div class="icon-row">
+            <div class="icon-circle" style="background: var(--color-actor-1)">🔀</div>
+            <div>
+              <strong>Variable message sizes</strong>
+              <p>Different experts receive different numbers of tokens per batch. NCCL assumes uniform sizes.</p>
+            </div>
+          </div>
+          <div class="icon-row">
+            <div class="icon-circle" style="background: var(--color-actor-2)">⏱️</div>
+            <div>
+              <strong>Latency critical for decoding</strong>
+              <p>During inference decoding, each step generates 1 token. Communication must complete in microseconds, not milliseconds.</p>
+            </div>
+          </div>
+          <div class="icon-row">
+            <div class="icon-circle" style="background: var(--color-actor-3)">🔢</div>
+            <div>
+              <strong>FP8 precision</strong>
+              <p>MoE models dispatch tokens in FP8 to save bandwidth, but recombine in BF16. This quantization/dequantization must happen during transfer.</p>
+            </div>
+          </div>
+          <div class="icon-row">
+            <div class="icon-circle" style="background: var(--color-actor-4)">💾</div>
+            <div>
+              <strong>SM occupation cost</strong>
+              <p>Traditional communication kernels occupy streaming multiprocessors that could run computation. DeepEP V2 reduced SM usage by 4x versus V1.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: Why can&apos;t you just use NCCL all-to-all for MoE dispatch?</strong>
+            <p>NCCL&apos;s all-to-all assumes each rank sends an equal-sized chunk to every other rank. But in MoE, the router sends a variable number of tokens to each expert — rank 0 might send 500 tokens to rank 2 and 3 tokens to rank 7. This irregular pattern requires custom scatter/gather logic, FP8 quantization on the fly, and latency-optimized paths for decode vs throughput-optimized paths for prefill. NCCL cannot express this without expensive workarounds.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 1 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module1">
+          <div class="quiz-question-block"
+               data-correct="option-c"
+               data-explanation-right="Right — in MoE, only top-K experts activate per token, keeping FLOPs constant while the model has massive parameter count. The all-to-all communication cost is the price you pay for this efficiency."
+               data-explanation-wrong="Not quite. Dense models activate all parameters; sparse MoE activates only a subset. The all-to-all pattern arises because tokens must travel to GPUs that hold their assigned experts.">
+            <h3 class="quiz-question">Your team is designing a 1-trillion-parameter model that must fit inference cost budgets. A colleague suggests MoE over a dense architecture. What is the key communication tradeoff they need to plan for?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>All-reduce across all ranks becomes more expensive because there are more parameters</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Data parallelism requires synchronized gradient updates across all experts simultaneously</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Each forward pass requires all-to-all token routing across expert-parallel GPUs, adding communication latency per MoE layer</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Attention heads must be synchronized across GPUs before expert routing can begin</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <div class="quiz-question-block"
+               data-correct="option-b"
+               data-explanation-right="Exactly. During prefill, you process hundreds or thousands of tokens at once, so you want maximum throughput — you can tolerate some latency as long as bandwidth is high. During decode, you generate one token at a time and the user is waiting, so each all-to-all round trip must complete as fast as possible."
+               data-explanation-wrong="Think about what changes between prefill and decode: the batch size. During prefill you have many tokens, during decode you have one. What does that imply about which resource (bandwidth vs latency) matters more in each case?">
+            <h3 class="quiz-question">During inference, a model does prefill (processing the prompt) then decode (generating tokens one by one). Why would you want two different EP kernel paths for these two phases?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Prefill uses FP8, decode uses BF16, requiring different quantization paths</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Prefill is throughput-bound (many tokens, maximize bandwidth), decode is latency-bound (one token, minimize round-trip time)</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Prefill runs on intranode links, decode runs on internode RDMA</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>They need different paths because decode requires backward passes through the MoE layer</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module1')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module1')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>
+<section class="module" id="module-2" style="background: var(--color-bg-warm)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">02</span>
+      <h1 class="module-title">The DeepEP Architecture</h1>
+      <p class="module-subtitle">How Python, C++, CUDA kernels, and network backends fit together — and why the layered design matters.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The Layered Stack</h2>
+        <p>
+          DeepEP is like an iceberg. The Python API you call is the tip.
+          Underneath sits a C++ binding layer, then
+          <span class="term" data-definition="CUDA kernels: programs that run directly on the GPU, written in a C-like language. They execute in parallel across thousands of GPU cores (streaming multiprocessors). DeepEP's kernels handle token packing, FP8 quantization, and the actual GPU-to-GPU data movement.">CUDA kernels</span>
+          compiled at runtime via
+          <span class="term" data-definition="JIT (Just-In-Time) compilation: compiling code right before it runs, rather than ahead of time. DeepEP uses JIT so the library needs no CUDA build step during pip install — kernels are compiled on first use and cached for future runs.">JIT</span>,
+          then the
+          <span class="term" data-definition="NCCL Gin backend: a lightweight, header-only extension to NCCL that provides the raw GPU-to-GPU RDMA operations DeepEP needs. 'Gin' refers to the internal backend name. It allows reusing existing NCCL communicators while adding fine-grained control over queue pairs and memory registration.">NCCL Gin backend</span>
+          for raw GPU-to-GPU data movement.
+        </p>
+
+        <div class="file-tree animate-in">
+          <div class="ft-folder open">
+            <span class="ft-name">deep_ep/</span>
+            <span class="ft-desc">Python package — what your model code imports</span>
+            <div class="ft-children">
+              <div class="ft-file">
+                <span class="ft-name">buffers/elastic.py</span>
+                <span class="ft-desc">ElasticBuffer class — the single unified API for all EP operations</span>
+              </div>
+              <div class="ft-file">
+                <span class="ft-name">buffers/legacy.py</span>
+                <span class="ft-desc">V1 Buffer class — kept for backward compatibility</span>
+              </div>
+              <div class="ft-folder">
+                <span class="ft-name">utils/</span>
+                <span class="ft-desc">EventOverlap, math helpers, NIC detection</span>
+              </div>
+            </div>
+          </div>
+          <div class="ft-folder open">
+            <span class="ft-name">csrc/</span>
+            <span class="ft-desc">C++ and CUDA source — compiled to a .so via JIT at runtime</span>
+            <div class="ft-children">
+              <div class="ft-folder">
+                <span class="ft-name">csrc/elastic/</span>
+                <span class="ft-desc">V2 kernel headers: dispatch.hpp, combine.hpp, engram.hpp</span>
+              </div>
+              <div class="ft-folder">
+                <span class="ft-name">csrc/kernels/</span>
+                <span class="ft-desc">Low-level GPU kernels for token packing, FP8 conversion</span>
+              </div>
+              <div class="ft-file">
+                <span class="ft-name">csrc/python_api.cpp</span>
+                <span class="ft-desc">PyBind11 bridge: exposes C++ functions to Python</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The Group Chat: How Components Talk</h2>
+        <p>Watch a dispatch call travel from Python down to the network — and back up.</p>
+
+        <div class="chat-window" id="chat-module2">
+          <div class="chat-messages">
+            <div class="chat-message" data-msg="0" data-sender="model" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-4)">M</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-4)">Model Code</span>
+                <p>buffer.dispatch(x, topk_idx=routing_decisions, num_experts=256, async_with_compute_stream=True)</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="1" data-sender="elastic" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-1)">E</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-1)">ElasticBuffer</span>
+                <p>Got it. Checking if we have enough buffer space... calculating SM count analytically... calling _C.dispatch_impl()</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="2" data-sender="cpp" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-2)">C</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-2)">C++ Binding</span>
+                <p>Received tensor pointers. Launching CUDA kernel on communication stream. Setting up QP (Queue Pair) connections via Gin backend.</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="3" data-sender="kernel" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-3)">K</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-3)">CUDA Kernel</span>
+                <p>Packing tokens into contiguous buffers. Converting FP16 to FP8. Initiating RDMA write to remote GPU memory. Running on 12 SMs so compute can use the rest.</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="4" data-sender="elastic" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-1)">E</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-1)">ElasticBuffer</span>
+                <p>Returning (recv_x, recv_topk_idx, recv_topk_weights, handle, event) to model code. Call event.current_stream_wait() before using results.</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="5" data-sender="model" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-4)">M</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-4)">Model Code</span>
+                <p>Running GEMM computation on local experts while communication is still in flight. Then event.current_stream_wait(). Now using received tokens.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="chat-typing" id="chat-module2-typing" style="display:none">
+            <div class="chat-avatar" id="chat-module2-typing-avatar">?</div>
+            <div class="chat-typing-dots">
+              <span class="typing-dot"></span>
+              <span class="typing-dot"></span>
+              <span class="typing-dot"></span>
+            </div>
+          </div>
+
+          <div class="chat-controls">
+            <button class="btn chat-next-btn">Next Message</button>
+            <button class="btn chat-all-btn">Play All</button>
+            <button class="btn chat-reset-btn">Replay</button>
+            <span class="chat-progress"></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The ElasticBuffer API in Plain English</h2>
+        <p>
+          In V2, all EP operations — high-throughput and low-latency — are unified under a single
+          <span class="term" data-definition="ElasticBuffer: the central object in DeepEP V2. You create one per process group and reuse it across many dispatch/combine calls. It pre-allocates GPU memory for communication buffers, calculates the optimal SM count analytically, and manages the NCCL Gin backend connections.">ElasticBuffer</span>
+          interface. Here is what creating one looks like, translated to plain English:
+        </p>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">CODE</span>
+            <pre><code>
+<span class="code-line"><span class="code-function">_buffer</span> = <span class="code-function">ElasticBuffer</span>(</span>
+<span class="code-line">    group,</span>
+<span class="code-line">    <span class="code-property">num_max_tokens_per_rank</span>=<span class="code-number">8192</span>,</span>
+<span class="code-line">    <span class="code-property">hidden</span>=<span class="code-number">7168</span>,</span>
+<span class="code-line">    <span class="code-property">num_topk</span>=<span class="code-number">8</span>,</span>
+<span class="code-line">    <span class="code-property">use_fp8_dispatch</span>=<span class="code-keyword">True</span>,</span>
+<span class="code-line">)</span>
+<span class="code-line"><span class="code-function">_num_comm_sms</span> = <span class="code-function">_buffer</span>.<span class="code-function">get_theoretical_num_sms</span>(</span>
+<span class="code-line">    <span class="code-property">num_experts</span>=<span class="code-number">256</span>, <span class="code-property">num_topk</span>=<span class="code-number">8</span></span>
+<span class="code-line">)</span>
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">Create a communication buffer for this group of GPUs...</p>
+              <p class="tl">Tell it which process group (set of GPUs) will communicate</p>
+              <p class="tl">Max tokens any one GPU will hold at once (for buffer sizing)</p>
+              <p class="tl">The size of each token embedding vector (7168 for DeepSeek-V3)</p>
+              <p class="tl">Each token routes to top-8 experts</p>
+              <p class="tl">Send tokens in compressed FP8 format to save 2x bandwidth</p>
+              <p class="tl">Close the constructor</p>
+              <p class="tl">Ask the buffer: how many GPU cores should I reserve for communication?</p>
+              <p class="tl">It calculates analytically — no auto-tuning needed (a V2 improvement)</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: What does "analytical SM calculation" mean and why is it an improvement over V1?</strong>
+            <p>V1 used auto-tuning: it ran multiple trial dispatches with different SM counts, measured throughput, and picked the best one. This added startup latency and could give wrong answers on different hardware. V2 uses a mathematical model based on the NIC bandwidth, NVLink bandwidth, number of experts, and hidden dimension to compute the theoretically optimal SM count before any actual communication runs. No measurement needed, no warmup overhead — just math.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Intranode vs Internode: Two Different Highways</h2>
+        <p>
+          DeepEP handles two fundamentally different transport paths, and picks the right one automatically based on your cluster topology.
+        </p>
+
+        <div class="pattern-cards stagger-children animate-in">
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">🔗</div>
+            <h4 class="pattern-title">NVLink (Intranode)</h4>
+            <p class="pattern-desc">GPUs on the same physical server. Bandwidth: up to 740 GB/s on SM100. Direct peer memory access — no CPU involvement.</p>
+          </div>
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">📡</div>
+            <h4 class="pattern-title">RDMA (Internode)</h4>
+            <p class="pattern-desc">GPUs on different servers, connected via InfiniBand. Bandwidth: ~90 GB/s per NIC. GPU writes directly to remote GPU memory — no TCP stack.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: In an EP 8x4 deployment (8 GPUs per node, 4 nodes), how does DeepEP route a token from GPU 0 (node 0) to an expert on GPU 5 (node 2)?</strong>
+            <p>DeepEP uses a "hybrid" topology-aware routing: instead of sending directly over RDMA from GPU 0 to a GPU on node 2 (which wastes bandwidth on cross-node links), it first uses NVLink to send the token to the GPU on node 0 that shares the same "orbit" (same slot index) as the destination. That GPU then forwards via RDMA to its peer on node 2, who uses NVLink to reach the final destination. This rail-optimized forwarding reduces total RDMA traffic at the cost of one extra NVLink hop — a worthwhile tradeoff given NVLink bandwidth dwarfs RDMA bandwidth.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 2 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module2">
+          <div class="quiz-question-block"
+               data-correct="option-b"
+               data-explanation-right="Correct. DeepEP uses JIT compilation so the kernels are compiled at first use and cached. This means zero CUDA build step during pip install — the library stays lightweight. The tradeoff is a one-time compilation delay on first run."
+               data-explanation-wrong="Think about why a library that uses JIT would avoid requiring CUDA at install time. What does JIT defer that ahead-of-time compilation does eagerly?">
+            <h3 class="quiz-question">A colleague complains that installing DeepEP does not require any CUDA build step, but the first inference job takes 20 extra seconds. What is the most likely explanation?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>DeepEP is downloading kernels from the internet on first use</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>JIT is compiling the CUDA kernels for your specific GPU architecture on first use, then caching them in EP_JIT_CACHE_DIR</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The ElasticBuffer is running auto-tuning to find the optimal SM count for your hardware</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>NCCL is establishing communicators across all ranks for the first time</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module2')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module2')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>
+<section class="module" id="module-3" style="background: var(--color-bg)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">03</span>
+      <h1 class="module-title">Token Dispatch Deep Dive</h1>
+      <p class="module-subtitle">What actually happens inside a dispatch call — from routing decisions to packed GPU memory writes.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The Dispatch / Combine Duality</h2>
+        <p>
+          Every MoE forward pass has two EP communication steps that are mathematical inverses of each other.
+          Think of them like a postal system: dispatch is sending letters to recipients, combine is the recipients
+          summarizing and mailing one reply back.
+        </p>
+
+        <div class="flow-steps animate-in">
+          <div class="flow-step">
+            <div class="flow-step-num">1</div>
+            <p>Router scores all experts per token</p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-num">2</div>
+            <p>DISPATCH: send tokens to assigned expert GPUs</p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-num">3</div>
+            <p>Each GPU runs GEMM on received tokens</p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-num">4</div>
+            <p>COMBINE: send results back to origin GPUs</p>
+          </div>
+          <div class="flow-arrow">→</div>
+          <div class="flow-step">
+            <div class="flow-step-num">5</div>
+            <p>Weighted sum of all expert outputs</p>
+          </div>
+        </div>
+
+        <p>
+          Critically, the backward pass is the forward pass run backwards:
+          the backward of combine is a dispatch, and the backward of dispatch is a combine.
+          DeepEP handles this elegantly with the same kernels.
+        </p>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: During training backward pass, what EP communication operations run and in what order?</strong>
+            <p>During the backward pass, you reverse the forward operations. The backward of combine_forward is combine_backward — which is actually a dispatch (you are scattering gradients back to the expert GPUs). The backward of dispatch_forward is dispatch_backward — which is actually a combine (you are reducing gradients from expert GPUs back to their origin). DeepEP expresses this in code: combine_backward calls _buffer.dispatch() and dispatch_backward calls _buffer.combine(). The same kernels handle both directions; the asymmetry is just in which tensor flows which way.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Inside dispatch(): Step by Step</h2>
+
+        <div class="step-cards animate-in">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <strong>Build the routing metadata</strong>
+              <p>Given topk_idx (shape: [num_tokens, top_k]), compute how many tokens each expert will receive. This is a histogram operation on GPU. Store as psum_num_recv_tokens_per_expert.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <strong>Pack tokens into contiguous send buffers</strong>
+              <p>Tokens destined for rank N are packed together. If FP8 dispatch is enabled, each token is quantized from BF16 to FP8 + a per-token scale factor during this packing.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <strong>Initiate RDMA/NVLink transfers</strong>
+              <p>The Gin backend initiates one-sided RDMA write operations. Each GPU writes directly into the pre-registered receive buffer of the remote GPU. No acknowledgment needed — it is fire-and-forget at the network level.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">4</div>
+            <div class="step-body">
+              <strong>Signal completion via mbarrier</strong>
+              <p>Once all tokens for a remote rank are written, a memory barrier signal is written to the receiver. The receive-side kernel polls this barrier to know when data is available without CPU involvement.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">5</div>
+            <div class="step-body">
+              <strong>Return EPHandle + EventOverlap</strong>
+              <p>The handle stores all routing metadata (needed for combine). The event lets you overlap computation while communication finishes on the comm stream.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The EPHandle: A Routing Map You Can Cache</h2>
+        <p>
+          The
+          <span class="term" data-definition="EPHandle: a Python object returned by dispatch() that contains all the routing metadata — which tokens went where, how many each expert received, the buffer slot indices. You pass it to combine() so it knows how to reverse the routing. You can also cache it for decode to avoid CPU synchronization on repeated iterations.">EPHandle</span>
+          is one of DeepEP&apos;s cleverest features. During inference decode, the same tokens are processed
+          in a loop with the same routing decisions (the router output barely changes between iterations).
+          Caching the handle means you skip the layout computation entirely.
+        </p>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">CODE</span>
+            <pre><code>
+<span class="code-keyword">if</span> cached_handle <span class="code-keyword">is not None</span>:
+    recv_x, _, _, handle, event = _buffer.<span class="code-function">dispatch</span>(
+        x,
+        <span class="code-property">handle</span>=cached_handle,
+        <span class="code-property">num_sms</span>=_num_comm_sms,
+        <span class="code-property">async_with_compute_stream</span>=<span class="code-keyword">True</span>,
+    )
+    <span class="code-keyword">return</span> recv_x, cached_handle.topk_idx, <span class="code-keyword">None</span>, handle, event
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">If we already know the routing from last time...</p>
+              <p class="tl">Dispatch tokens using the cached layout</p>
+              <p class="tl">Pass the cached handle — skip the histogram computation</p>
+              <p class="tl">Use our pre-calculated SM count</p>
+              <p class="tl">Start communication, let compute overlap on main stream</p>
+              <p class="tl">Close the dispatch call</p>
+              <p class="tl">Return: received tokens, OLD routing decisions (no CPU sync needed), None for weights, new handle, sync event</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: What CPU synchronization does the handle-caching pattern avoid, and why does that matter for decode latency?</strong>
+            <p>Without caching, every decode step requires a CPU-GPU sync to read out "how many tokens did each rank receive?" — needed to set up the combine buffers. This sync stalls the GPU pipeline while the CPU waits for a device-to-host memory copy. In decode, where each step takes only milliseconds, a single CPU sync can add 10-100 microseconds of bubble time. With a cached handle, the token counts are already known from the previous step, so the GPU can start the combine kernel immediately without waiting for the CPU to compute anything.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">FP8 Dispatch: Bandwidth Optimization</h2>
+        <p>
+          Sending tokens in
+          <span class="term" data-definition="FP8: an 8-bit floating point format. Compared to BF16 (16-bit), FP8 uses half the bandwidth but has lower precision. DeepEP dispatches in FP8 to maximize throughput — the RDMA NIC bandwidth is the bottleneck, so halving the bytes sent nearly doubles effective throughput.">FP8</span>
+          instead of
+          <span class="term" data-definition="BF16: Brain Float 16 — a 16-bit floating point format used widely in AI workloads. It has the same exponent range as FP32 but with a shorter mantissa. Most GPU matrix operations run in BF16. DeepEP receives token output in BF16 for combine.">BF16</span>
+          is a key throughput optimization. The dispatch kernel quantizes on the fly:
+        </p>
+
+        <div class="pattern-cards animate-in">
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">📏</div>
+            <h4 class="pattern-title">Per-token Scaling</h4>
+            <p class="pattern-desc">Each token gets its own scale factor = max(abs(token)) / 448. This preserves dynamic range per-token, minimizing quantization error.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">📦</div>
+            <h4 class="pattern-title">Packed Transfer</h4>
+            <p class="pattern-desc">The FP8 data and float scale are sent together in the RDMA write. Receiver unpacks back to BF16 before the expert GEMM kernel runs.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-3)">
+            <div class="pattern-icon" style="background: var(--color-actor-3)">2x</div>
+            <h4 class="pattern-title">~2x Bandwidth Gain</h4>
+            <p class="pattern-desc">BF16 is 2 bytes/element; FP8 is 1 byte/element. On a CX7 NIC at ~90 GB/s peak, FP8 lets you move twice as many tokens in the same time window.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 3 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module3">
+          <div class="quiz-question-block"
+               data-correct="option-c"
+               data-explanation-right="Spot on. The handle stores token-count-per-expert metadata. Without it, combine would not know how many tokens to collect from each rank or where in the receive buffer each expert slot starts. The handle is the map that lets combine reverse exactly what dispatch did."
+               data-explanation-wrong="Think about what information combine needs that dispatch computed: specifically, how many tokens ended up at each expert, and what were their buffer slot indices. Without that, how would combine know what to collect?">
+            <h3 class="quiz-question">A new engineer removes the EPHandle from the combine() call to simplify the code. What breaks, and why?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The FP8 scale factors cannot be retrieved, causing numerical corruption</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The NCCL communicator loses track of which ranks participated in dispatch</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Combine cannot reconstruct the per-expert token counts or buffer slot indices needed to know which received tokens belong to which origin rank</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The SM count used in dispatch cannot be reused, causing a recomputation hang</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <div class="quiz-question-block"
+               data-correct="option-a"
+               data-explanation-right="Yes. FP8 quantization reduces token size by 2x, nearly doubling effective bandwidth on the NIC-bottlenecked RDMA path. But on NVLink (which is much faster), bandwidth is not the bottleneck — latency is. The FP8 quantization/dequantization overhead can outweigh the bandwidth savings in that regime."
+               data-explanation-wrong="Consider what FP8 saves (bytes on the wire) vs what it costs (compute to quantize/dequantize). On which path is bandwidth the binding constraint?">
+            <h3 class="quiz-question">FP8 dispatch is most beneficial in which scenario?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Internode RDMA transfers where NIC bandwidth is the bottleneck and token payloads are large</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Intranode NVLink transfers where every microsecond of latency matters</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Decode mode where each step sends exactly one token per rank</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Training backward pass where numerical precision is most critical</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module3')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module3')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>
+<section class="module" id="module-4" style="background: var(--color-bg-warm)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">04</span>
+      <h1 class="module-title">RDMA &amp; NVLink</h1>
+      <p class="module-subtitle">How GPUs talk directly to each other without wasting CPU cycles — the two hardware highways that make DeepEP fast.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Why Normal Networking Is Too Slow</h2>
+        <p>
+          Standard
+          <span class="term" data-definition="TCP/IP: the networking protocol stack used by the internet and most enterprise networks. Data flows: GPU memory → CPU → kernel network stack → NIC → network → NIC → CPU → GPU memory. Each step adds latency and wastes GPU cycles waiting.">TCP/IP</span>
+          networking requires data to bounce through the CPU: GPU copies to CPU memory,
+          CPU hands it to the kernel network stack, the NIC sends it, the remote CPU receives it
+          and copies to GPU memory. For a 7168-dimensional token at BF16, that is 14KB touching
+          the CPU at every send. At millions of tokens per second, this is catastrophic.
+        </p>
+        <p>
+          <span class="term" data-definition="RDMA (Remote Direct Memory Access): a network technology where one GPU can write directly into another GPU's memory over the network, completely bypassing the CPU and kernel. The CPU only registers the memory buffers once at startup — after that, every transfer is GPU-driven.">RDMA</span>
+          eliminates all of that. After a one-time registration of GPU memory buffers
+          (which DeepEP&apos;s ElasticBuffer handles at initialization), the GPU can
+          write directly into remote GPU memory over
+          <span class="term" data-definition="InfiniBand: a high-performance network fabric used in AI data centers. Unlike Ethernet, InfiniBand was designed specifically for low-latency, high-bandwidth cluster communication. A CX7 InfiniBand NIC provides ~400 Gb/s (~50 GB/s) per port.">InfiniBand</span>
+          — no CPU, no kernel, no TCP stack.
+        </p>
+
+        <div class="pattern-cards animate-in">
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-5)">
+            <div class="pattern-icon" style="background: var(--color-actor-5)">🐢</div>
+            <h4 class="pattern-title">TCP Path</h4>
+            <p class="pattern-desc">GPU → CPU copy → kernel net stack → NIC → network → NIC → CPU → GPU copy. 5+ memory copies, microseconds of software latency, CPU is fully involved.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">⚡</div>
+            <h4 class="pattern-title">RDMA Path</h4>
+            <p class="pattern-desc">GPU DMA → NIC → network → NIC → GPU DMA. Zero CPU involvement. One memory copy (source GPU to NIC), one at destination. Sub-microsecond software overhead.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">How RDMA Works: Queue Pairs</h2>
+        <p>
+          RDMA uses a
+          <span class="term" data-definition="Queue Pair (QP): the fundamental unit of RDMA communication. Each QP has a Send Queue and a Receive Queue. The sender posts a 'work request' describing source address, destination address, and size. The NIC processes it independently of the CPU. DeepEP's Gin backend manages these QPs.">Queue Pair (QP)</span>
+          abstraction. Think of it like a pre-addressed envelope slot:
+          once you set up the QP (address, memory registration), posting a write is like
+          dropping a letter in the slot — the postal service (NIC) handles delivery,
+          you do not wait around.
+        </p>
+
+        <div class="step-cards animate-in">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <strong>Memory Registration (at startup)</strong>
+              <p>DeepEP registers GPU communication buffers with the InfiniBand HCA (Host Channel Adapter). This gives the NIC physical addresses to read/write without CPU mediation.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <strong>QP Connection Setup (at startup)</strong>
+              <p>All-to-all QP connections are established between every rank pair. With 256 ranks and 8 QPs per connection, this is managed analytically by Gin to avoid QP exhaustion.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <strong>RDMA Write during dispatch</strong>
+              <p>The dispatch CUDA kernel posts write work requests to the NIC. The NIC DMA-reads packed token data from the source GPU and DMA-writes it to the pre-registered destination buffer on the remote GPU.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">4</div>
+            <div class="step-body">
+              <strong>Completion Signaling via mbarrier</strong>
+              <p>A memory barrier flag in the destination buffer is atomically incremented when all tokens for that batch arrive. The receive kernel polls this flag using GPU-side atomic reads — no CPU round trip.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">NVLink: The Intranode Superhighway</h2>
+        <p>
+          When experts are on GPUs in the same physical server, DeepEP uses
+          <span class="term" data-definition="NVLink: NVIDIA's proprietary high-speed interconnect between GPUs on the same server. On Hopper (H100), NVLink 4.0 provides 900 GB/s of total GPU-to-GPU bandwidth. On Blackwell (B200), it is even higher. This is 10x+ faster than RDMA over InfiniBand.">NVLink</span>
+          instead of RDMA. The difference is staggering:
+        </p>
+
+        <div class="badge-list animate-in">
+          <div class="badge-item">
+            <code class="badge-code">NVLink (SM100, EP8)</code>
+            <span class="badge-desc">726–740 GB/s bidirectional — nearly saturates the hardware limit with DeepEP V2</span>
+          </div>
+          <div class="badge-item">
+            <code class="badge-code">RDMA CX7 (EP 8x2)</code>
+            <span class="badge-desc">~90 GB/s — limited by NIC bandwidth, not network switch or PCIe</span>
+          </div>
+          <div class="badge-item">
+            <code class="badge-code">PCIe (no NVLink)</code>
+            <span class="badge-desc">~64 GB/s theoretical, ~30 GB/s practical — last resort for non-NVLink setups</span>
+          </div>
+        </div>
+
+        <p style="margin-top: var(--space-6)">
+          NVLink transfers are initiated by the same CUDA kernels but write to peer GPU memory
+          using
+          <span class="term" data-definition="TMA (Tensor Memory Accelerator): an H100/B200 hardware unit that handles bulk memory copies between SMEM and GMEM — or between peer GPUs over NVLink — without SM occupancy. The Hybrid-EP branch exploits TMA for minimal SM usage during NVLink transfers.">TMA (Tensor Memory Accelerator)</span>
+          instructions where available, eliminating SM occupation for the copy itself.
+        </p>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Traffic Isolation: Preventing Interference</h2>
+        <p>
+          In a shared cluster, multiple jobs might use the same InfiniBand fabric simultaneously.
+          Without traffic isolation, EP traffic and other training traffic (e.g., all-reduce for DP/TP)
+          can compete for the same virtual lanes and degrade each other.
+        </p>
+
+        <div class="callout callout-info animate-in">
+          <div class="callout-icon">💡</div>
+          <div class="callout-content">
+            <strong class="callout-title">Virtual Lanes in InfiniBand</strong>
+            <p>InfiniBand switches support multiple Virtual Lanes (VLs) — think of them as separate priority lanes on a highway. DeepEP V2 lets you set the service level index via EP_OVERRIDE_RDMA_SL or the sl_idx argument, assigning EP traffic to a dedicated lane separate from all-reduce and other workloads.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: Why does DeepEP recommend disabling congestion control on InfiniBand?</strong>
+            <p>Congestion control in InfiniBand works by throttling senders when a switch buffer fills up. For EP dispatch, the communication pattern is bursty and highly synchronized — all ranks dispatch at the same moment. Congestion control would reduce bandwidth exactly when you need it most. The recommendation is to instead use traffic isolation (separate VLs for EP vs other traffic) and adaptive routing (distributing flows across multiple physical paths) to prevent congestion in the first place, rather than reacting to it after the fact.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 4 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module4">
+          <div class="quiz-question-block"
+               data-correct="option-d"
+               data-explanation-right="Correct. RDMA requires pre-registering memory buffers with the NIC so the NIC has physical addresses to use. If you allocate a new tensor mid-run and try to RDMA-write it without registration, the NIC has no mapping for that address. This is why DeepEP pre-allocates fixed communication buffers in ElasticBuffer at initialization time."
+               data-explanation-wrong="Think about what RDMA needs at the hardware level: the NIC must know the physical address of the memory it is reading from and writing to. What happens if you try to use an unregistered address?">
+            <h3 class="quiz-question">A developer tries to bypass DeepEP and manually initiate an RDMA write from a freshly-allocated PyTorch tensor to a remote GPU. The NIC throws an error. Why?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>PyTorch tensors cannot be used with RDMA because they have gradient tracking overhead</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The InfiniBand QP connection has not been established for this rank pair yet</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>RDMA writes require BF16 tensors; arbitrary PyTorch dtypes are not supported</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The tensor memory has not been registered with the NIC, so the HCA has no physical address mapping for it</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module4')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module4')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>
+<section class="module" id="module-5" style="background: var(--color-bg)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">05</span>
+      <h1 class="module-title">Low-Latency vs Normal Priority</h1>
+      <p class="module-subtitle">Two kernel paths optimized for completely different goals — and how to pick the right one for your workload.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">One Buffer, Two Modes</h2>
+        <p>
+          DeepEP V2&apos;s ElasticBuffer exposes a unified API, but underneath, the dispatch kernel
+          takes one of two completely different paths depending on your workload.
+          Think of it like an airport with two terminals: domestic (short, fast, high frequency)
+          and international (longer, more cargo, optimized for throughput).
+        </p>
+
+        <div class="pattern-cards animate-in">
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">⚡</div>
+            <h4 class="pattern-title">Low-Latency Mode</h4>
+            <p class="pattern-desc">Designed for inference decode. Each step sends 1 token per GPU. Goal: minimize time-to-first-result. Uses low-latency RDMA protocol. Typical: ~40-60 microseconds round trip.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">📦</div>
+            <h4 class="pattern-title">Normal Priority (High Throughput)</h4>
+            <p class="pattern-desc">Designed for prefill and training. Thousands of tokens per batch. Goal: maximize GB/s of token data moved. Saturates NIC bandwidth. Higher single-call latency, but better tokens/second overall.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Why Latency and Throughput Require Different Algorithms</h2>
+        <p>
+          The fundamental tension: techniques that maximize bandwidth
+          <em>hurt</em> latency, and vice versa. This is not a DeepEP limitation — it is physics.
+        </p>
+
+        <div class="step-cards animate-in">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <strong>Batching improves throughput</strong>
+              <p>Sending 1000 tokens as one big RDMA write is more efficient than 1000 individual writes. But if you only have 1 token, you cannot batch — you must send it immediately, paying per-message overhead.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <strong>Pipeline depth helps throughput, hurts latency</strong>
+              <p>High-throughput kernels use deep pipelines: start unpacking the next batch while the current one is being processed. Pipeline fill time adds latency for small batches.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <strong>RDMA atomic operations add RTT latency</strong>
+              <p>Standard RDMA dispatch uses atomic operations to synchronize — each requires a round-trip acknowledgment. The low-latency path avoids these extra RTTs using alternative synchronization.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: The V2 README says "0 SM RDMA low-latency EP is no longer supported" — why was it removed, and what replaced it?</strong>
+            <p>In V1, the low-latency RDMA mode used NVSHMEM, which provided a zero-SM path by having the NIC do all the work via one-sided operations. However, NVSHMEM is heavyweight to install and manage. In V2, DeepEP switched to the NCCL Gin backend which is header-only and lightweight — but the Gin-based implementation requires some SM occupation for coordination. The trade-off was: slightly more SM usage (now 4-6 for normal mode vs 24 in V1), but a dramatically simpler dependency story and better overall performance. The 0-SM goal was achieved for Engram, PP, and CP operations using different mechanisms (RDMA and Copy Engine respectively).</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The LL Dispatch Layered Algorithm (PR #500)</h2>
+        <p>
+          A key community contribution shows how even the low-latency path can be optimized.
+          The original LL dispatch sent tokens directly over RDMA to their final destination GPU.
+          The problem: in a multi-node setup, many tokens go to GPUs on the same "orbit" (same slot index across nodes)
+          as an intermediate hop — sending directly bypasses a much faster local shortcut.
+        </p>
+
+        <div class="callout callout-perf animate-in">
+          <div class="callout-icon">📈</div>
+          <div class="callout-content">
+            <strong class="callout-title">PR #500: LL Dispatch Layered Algorithm — The Key Insight</strong>
+            <p>Original: GPU 0 on node 0 sends token directly to GPU 5 on node 2 via RDMA. Problem: that same RDMA link carries many similar direct messages — it is the bottleneck. Optimization: GPU 0 sends to GPU 0 on node 2 via RDMA (same-orbit), then GPU 0 on node 2 forwards to GPU 5 on node 2 via NVLink (very fast). Total RDMA traffic drops by up to ~8x in an EP=64 (8 GPUs/node, 8 nodes) deployment. This "two-hop with NVLink shortcut" pattern matches what the normal-priority mode already used — the PR brought it to the LL path.</p>
+          </div>
+        </div>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">ENVIRONMENT VARIABLE</span>
+            <pre><code>
+<span class="code-comment"># To disable the layered algo (v1 behavior):</span>
+<span class="code-property">DEEPEP_DISABLE_LL_DISPATCH_OPT</span>=<span class="code-number">1</span>
+
+<span class="code-comment"># This feature conflicts with fault-tolerant EP</span>
+<span class="code-comment"># (elasticity support, PR #370). Cannot use both.</span>
+<span class="code-comment"># Enabled by default — most users want this.</span>
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">This env var lets you opt out of the optimization</p>
+              <p class="tl">Set to 1 to go back to direct RDMA sends</p>
+              <p class="tl">Important compatibility note:</p>
+              <p class="tl">The layered routing assumes static cluster membership</p>
+              <p class="tl">If you use dynamic EP (nodes can fail and be removed), disable this</p>
+              <p class="tl">For stable production deployments, keep it enabled — it is faster</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Communication-Computation Overlap</h2>
+        <p>
+          One of DeepEP&apos;s biggest performance wins is the ability to overlap communication with computation.
+          Think of a chef who starts washing dishes while the pasta is boiling — the wall clock time
+          is less than doing them sequentially.
+        </p>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">CODE</span>
+            <pre><code>
+<span class="code-comment"># Dispatch starts on comm stream (async)</span>
+recv_x, idx, wts, handle, event = <span class="code-function">dispatch_forward</span>(
+    x, topk_idx, topk_weights, ...)
+
+<span class="code-comment"># While communication is in-flight,</span>
+<span class="code-comment"># run computation on the compute stream:</span>
+local_output = <span class="code-function">run_local_experts</span>(local_tokens)
+
+<span class="code-comment"># Now synchronize: wait for remote tokens</span>
+event.<span class="code-function">current_stream_wait</span>()
+
+<span class="code-comment"># Safe to use recv_x now</span>
+remote_output = <span class="code-function">run_remote_experts</span>(recv_x)
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">Start sending tokens to remote GPUs (non-blocking)</p>
+              <p class="tl">This runs on a separate communication CUDA stream</p>
+              <p class="tl">Returns immediately with a future (event) to check later</p>
+              <p class="tl">While the network is busy transferring...</p>
+              <p class="tl">...run GEMM on local expert tokens</p>
+              <p class="tl">This overlaps with network transfer — free compute!</p>
+              <p class="tl">Now block until the communication stream finishes</p>
+              <p class="tl">If local GEMM took longer than transfer: zero wait time here</p>
+              <p class="tl">Now remote tokens have arrived and are safe to use</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: What determines whether overlap actually hides communication latency? How do you measure if it is working?</strong>
+            <p>Overlap works when the computation side takes at least as long as the communication side. If your local expert GEMM takes 500 microseconds and the RDMA dispatch takes 300 microseconds, you get 300 microseconds "for free." You can measure this with NVIDIA Nsight Systems: look at the timeline and verify that the GPU compute kernels and the NIC DMA operations overlap in time. If you see the GPU idle after dispatch() and before event.current_stream_wait(), your computation is not filling the communication gap — increase local batch size, add more computation, or accept the overlap is not achievable for that workload.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 5 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module5">
+          <div class="quiz-question-block"
+               data-correct="option-b"
+               data-explanation-right="Exactly. During decode, the user is waiting for each token, so minimizing per-step latency matters more than maximizing bandwidth. You only have 1 token per GPU per step, so batching is not possible anyway. The low-latency path is designed for this: minimize round-trip time, even at the cost of slightly less bandwidth efficiency."
+               data-explanation-wrong="Think about what the user experiences in decode mode. Each generated token requires one EP round trip. What metric directly controls the time between tokens the user sees appear?">
+            <h3 class="quiz-question">You are building an inference server for a chatbot. During decode (token generation), which EP mode should you use and why?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Normal priority — it uses better batching and achieves higher token throughput overall</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Low-latency — minimize per-step round-trip time so the user sees tokens appear as fast as possible</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Either mode — they are equivalent when batch size is 1</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Low-latency only for internode, normal priority for intranode</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module5')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module5')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>
+<section class="module" id="module-6" style="background: var(--color-bg-warm)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">06</span>
+      <h1 class="module-title">Performance PRs: How the Team Optimizes</h1>
+      <p class="module-subtitle">Real pull requests from the DeepEP repo showing the reasoning, techniques, and measurement discipline behind production-grade optimization.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">PR #605: EPv2 — The Architecture Rewrite</h2>
+        <p>
+          The biggest performance PR in DeepEP history. EPv2 achieved up to
+          <strong>1.3x peak performance</strong> while reducing SM usage from 24 to just 4-6 for
+          V3-style training — a 4x improvement in SM efficiency.
+        </p>
+
+        <div class="step-cards animate-in">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <div class="step-body">
+              <strong>Switch from NVSHMEM to NCCL Gin backend</strong>
+              <p>NVSHMEM required a separate installation, used large memory footprints, and could not reuse existing NCCL communicators. Gin is header-only, lightweight, and composable with the rest of your NCCL collective calls.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <div class="step-body">
+              <strong>Fully JIT kernel compilation</strong>
+              <p>Eliminated the CUDA build step from installation. Kernels are compiled at first use and cached. Reduces the barrier to deployment in constrained environments (Docker, pip wheels).</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <div class="step-body">
+              <strong>Analytical SM calculation</strong>
+              <p>Replaced auto-tuning with a mathematical model. Given hidden dim, num_topk, NIC bandwidth, and NVLink bandwidth, computes the theoretically optimal SM count. Zero warmup overhead.</p>
+            </div>
+          </div>
+          <div class="step-card">
+            <div class="step-num">4</div>
+            <div class="step-body">
+              <strong>New GEMM layout for larger EP scale</strong>
+              <p>Unified high-throughput and low-latency APIs under one ElasticBuffer. Supports EP domains up to EP2048 (2048 GPUs for expert parallelism) — V1 topped out at much smaller configurations.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-perf animate-in">
+          <div class="callout-icon">📈</div>
+          <div class="callout-content">
+            <strong class="callout-title">Benchmark Result (V2 vs V1, SM90, EP 8x2)</strong>
+            <p>V1: 24 SMs, ~70 GB/s bottleneck bandwidth. V2: 12 SMs, 90 GB/s bottleneck bandwidth. Less hardware resource, higher performance — because V2 better utilizes the NIC bandwidth by reducing coordination overhead.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">PR #504: Hybrid-EP Optimization — 6 Targeted Fixes</h2>
+        <p>
+          Not all optimizations are architectural rewrites. PR #504 shows the systematic,
+          small-increment optimization style: identify every inefficiency, measure, fix.
+          Six changes in one PR:
+        </p>
+
+        <div class="pattern-cards animate-in">
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">🗺️</div>
+            <h4 class="pattern-title">Topo-Aware RDMA</h4>
+            <p class="pattern-desc">Added topology detection for RDMA paths. Previously assumed a uniform network; now detects rail topology and picks shortest-path routes for each rank pair.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">📏</div>
+            <h4 class="pattern-title">Small Hidden / Large EP</h4>
+            <p class="pattern-desc">Optimized the common case of smaller hidden dimensions at large EP scale. Prior code was tuned for large hidden+small EP; this fixed the inverse case for wider deployments.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-3)">
+            <div class="pattern-icon" style="background: var(--color-actor-3)">🔄</div>
+            <h4 class="pattern-title">Merged 2 Syncs to 1</h4>
+            <p class="pattern-desc">Two consecutive barrier synchronizations were merged into one. Each barrier costs a round-trip latency; eliminating one removes ~50-200 microseconds per dispatch call.</p>
+          </div>
+          <div class="pattern-card" style="border-top: 3px solid var(--color-actor-4)">
+            <div class="pattern-icon" style="background: var(--color-actor-4)">📐</div>
+            <h4 class="pattern-title">Dynamic Sequence Length</h4>
+            <p class="pattern-desc">RDMA path now handles variable sequence lengths without reallocation. Previously required worst-case buffer sizing; now adapts dynamically per batch.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">PR #588: Permute/Unpermute Fusion</h2>
+        <p>
+          One of the hardest performance wins: eliminating memory reads. Before the dispatch kernel
+          can send tokens, it must permute them — reorder from per-token layout to per-expert layout.
+          Before PR #588, this was a separate kernel launch. After: fused into the dispatch kernel itself.
+        </p>
+
+        <div class="callout callout-info animate-in">
+          <div class="callout-icon">💡</div>
+          <div class="callout-content">
+            <strong class="callout-title">Why Kernel Fusion Matters</strong>
+            <p>Every standalone kernel launch costs: GPU memory write (of permuted tokens), GPU memory read (to pack them for RDMA). A fused kernel eliminates that intermediate write-then-read pair. For 7168-dimensional tokens at FP8, that is 7168 bytes per token written and then immediately re-read — pure wasted bandwidth. Fusion also reduces kernel launch overhead (each CUDA kernel launch costs ~5-10 microseconds of GPU scheduler time).</p>
+          </div>
+        </div>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">BEFORE (two kernels)</span>
+            <pre><code>
+<span class="code-comment"># Kernel 1: permute tokens to expert layout</span>
+permuted = <span class="code-function">permute_kernel</span>(tokens, topk_idx)
+<span class="code-comment"># ↑ writes 7168 bytes/token to GPU memory</span>
+
+<span class="code-comment"># Kernel 2: pack + RDMA send</span>
+<span class="code-function">dispatch_kernel</span>(permuted, ...)
+<span class="code-comment"># ↑ reads those 7168 bytes back immediately</span>
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">Old code: two separate GPU programs</p>
+              <p class="tl">First: rearrange tokens in order of destination expert</p>
+              <p class="tl">This writes the full token buffer to GPU memory</p>
+              <p class="tl">Then: pack tokens and trigger RDMA sends</p>
+              <p class="tl">This immediately reads the same buffer we just wrote</p>
+              <p class="tl">The round-trip to GPU memory is pure waste — no computation happened</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: How would you measure whether a kernel fusion actually improved performance?</strong>
+            <p>Three-step measurement discipline: (1) Baseline: use NVIDIA Nsight Compute to profile the two-kernel path. Record total GPU memory read/write bytes, kernel duration, and memory bandwidth utilization. (2) After fusion: profile the single fused kernel. The fused version should show fewer total bytes accessed (no intermediate buffer) and lower total duration. (3) End-to-end: run a full dispatch-combine cycle with a realistic batch size and compare wall-clock throughput (GB/s) before and after. Watch for cases where the fusion hurts register pressure or increases kernel complexity enough to offset the memory bandwidth savings — this happens if the fused kernel becomes register-bound.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">PR #642: Fence Before TMA Load — A Correctness + Performance Fix</h2>
+        <p>
+          Not all performance PRs are pure optimization. PR #642 adds a
+          <span class="term" data-definition="Memory fence / barrier: a hardware instruction that ensures all prior memory operations have completed before proceeding. In CUDA, mbarrier is a special shared-memory fence used to synchronize between threads in a block or signal completion to waiting threads.">fence.proxy.async</span>
+          instruction between an mbarrier wait and a TMA load.
+          This is a correctness fix that also prevents a stall.
+        </p>
+
+        <div class="callout callout-warning animate-in">
+          <div class="callout-icon">⚠️</div>
+          <div class="callout-content">
+            <strong class="callout-title">The Bug Without the Fence</strong>
+            <p>On Hopper GPUs, TMA loads and mbarrier operations can be observed out-of-order by the async proxy agent unless a fence is inserted. Without the fence, a TMA load could start before the mbarrier confirming data arrival is fully visible — causing the kernel to read garbage data. The fence ensures the "data is ready" signal is fully propagated to all proxy agents before the TMA load begins.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: How do you debug a data corruption issue in a distributed GPU kernel?</strong>
+            <p>Methodical approach: (1) First establish if it is deterministic — run 10x with the same seed. Non-deterministic implies a race condition or ordering issue; deterministic implies a logic bug. (2) Reduce scope: test with N=2 GPUs, smallest possible batch, simple routing patterns. (3) Add kernel-side assertions: CUDA_LAUNCH_BLOCKING=1 + assert() inside kernels to catch invalid values early. (4) Compare against a CPU reference implementation of the same dispatch logic. (5) Use compute-sanitizer (the successor to cuda-memcheck) which detects race conditions and invalid memory accesses. (6) For ordering issues specifically: PTX-level analysis using EP_JIT_DUMP_PTX=1 to examine the exact instruction sequence and verify fence placement matches the GPU memory consistency model for that architecture.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 6 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module6">
+          <div class="quiz-question-block"
+               data-correct="option-c"
+               data-explanation-right="Right. The analytical SM calculator uses: NIC bandwidth (determines RDMA throughput ceiling), NVLink bandwidth (determines intranode throughput ceiling), hidden dimension (bytes per token), and num_topk (how many sends per token). From these, it calculates the minimum SMs needed to keep the NIC fully saturated — adding more SMs beyond that point wastes cores without improving throughput."
+               data-explanation-wrong="Think about what determines how fast the communication can go. The bottleneck is the network hardware (NIC or NVLink). How many SMs do you need to keep that hardware fully utilized? What parameters describe the data rate vs the hardware bandwidth?">
+            <h3 class="quiz-question">The analytical SM calculator in V2 needs to know which parameters to compute the optimal SM count? (Select all that conceptually apply)</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>GPU clock speed, CUDA driver version, and PyTorch version</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Number of attention heads, sequence length, and key/value dimension</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>NIC bandwidth, NVLink bandwidth, hidden dimension, and num_topk — i.e., the data rate vs hardware bandwidth</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Number of layers, total model parameters, and optimizer state size</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module6')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module6')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>
+<section class="module" id="module-7" style="background: var(--color-bg)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">07</span>
+      <h1 class="module-title">Interview Prep: Senior Engineer Questions</h1>
+      <p class="module-subtitle">12 interview questions at the senior/staff level — with detailed answers that show the depth interviewers expect.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Systems Design: All-to-All Communication</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q1: What is the all-to-all communication pattern and why is it a bottleneck in MoE?</strong>
+            <p>All-to-all is a collective operation where every process sends a unique piece of data to every other process. Unlike all-reduce (which aggregates, so data size stays constant), all-to-all has data volume proportional to N (number of ranks). For MoE: each GPU generates tokens, routes them via a learned gating network, and must send each token to the GPU holding its assigned expert — different tokens go to different destinations. The bottleneck is bandwidth: with EP=256, each dispatch step moves O(batch_size * hidden_dim * num_topk) bytes across the fabric. At 8K tokens, hidden=7168, top-8, BF16: that is 8192 * 7168 * 8 * 2 bytes = ~900MB per dispatch per layer. At 61 layers in DeepSeek-V3, the total communication volume per forward pass is enormous — which is exactly why DeepEP exists to optimize it.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q2: How does DeepEP achieve overlap between communication and computation?</strong>
+            <p>DeepEP exploits the fact that CUDA supports multiple streams executing concurrently. Dispatch runs on a dedicated communication stream. The model code immediately returns to the caller with an EventOverlap object that wraps a CUDA event. The caller then runs computation on the main stream (e.g., local expert GEMMs or attention). When results are needed, the caller calls event.current_stream_wait(), which inserts a CUDA stream-to-stream wait dependency — the main stream blocks only if the comm stream has not finished yet. If local computation takes longer than communication (the ideal case), there is zero wait. The GPU SM utilization stays high throughout. In practice, overlap is most effective when the model has enough local work to fill the communication window — for very large batches, this is easy; for decode with batch_size=1, it is harder.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Networking Deep Dives</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q3: What is RDMA and how does it differ from standard TCP/IP GPU communication?</strong>
+            <p>RDMA (Remote Direct Memory Access) allows a NIC to read from or write to remote memory without involving the remote CPU. The key difference from TCP/IP: in TCP, data travels GPU memory → PCIe → CPU DRAM → kernel socket buffer → NIC → network → NIC → kernel socket buffer → CPU DRAM → PCIe → GPU memory — touching the CPU twice and adding software latency at every step. With RDMA (InfiniBand or RoCE): after a one-time setup phase where both sides register memory buffers with the HCA, the GPU can post a write work request to the NIC, which directly DMAs from source GPU memory and writes to the pre-registered destination buffer in the remote GPU — zero CPU involvement, one memory copy at each end. Latency: TCP typically 50-100+ microseconds end-to-end per small message; RDMA: 1-3 microseconds. For EP dispatch where a rank sends different chunks to each of 255 other ranks simultaneously, RDMA is the only viable approach at scale.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q4: What is a Queue Pair and how does DeepEP manage QP scalability at EP=256?</strong>
+            <p>A Queue Pair (QP) is an InfiniBand abstraction: a pair of work queues (Send Queue + Receive Queue) representing a connection between two endpoints. Each QP requires NIC resources. The problem at EP=256: a fully-connected topology needs 256*255/2 = 32,640 QPs if each rank pair has one. Most NICs support at most a few thousand QPs total. DeepEP solves this through the NCCL Gin backend, which: (a) uses multi-path routing (multiple QPs per pair, each carrying different traffic) to improve bandwidth utilization without proportionally increasing QP count; (b) reuses existing NCCL communicator QPs where possible rather than allocating fresh ones; (c) uses analytical calculation to determine the minimum number of QPs needed to saturate available bandwidth for a given topology configuration. The environment variable EP_OVERRIDE_RDMA_SL also helps by traffic-isolating EP flows from other NCCL collectives that share the same QPs.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Performance Engineering</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q5: How would you benchmark the performance of a collective communication library like DeepEP?</strong>
+            <p>Three-level benchmark approach: (1) Microbenchmark: isolate one dispatch or combine call with fixed batch size, measure wall-clock time across 100+ iterations (excluding warmup), compute bottleneck bandwidth = bytes_transferred / time. Compare against theoretical NIC bandwidth (90 GB/s for CX7). If you get 80%+ of theoretical, the kernel is well-optimized. (2) System benchmark: run a full MoE layer (dispatch + expert GEMMs + combine) and measure end-to-end latency. This reveals whether communication and computation truly overlap. Profile with Nsight Systems to visualize the timeline. (3) Production benchmark: run with realistic model configuration (DeepSeek-V3 settings: 8K tokens, hidden=7168, top-8, FP8 dispatch), measure tokens/second/GPU. Also measure SM occupancy — a library using 24 SMs for communication when 6 SMs suffice is wasting 18 SMs that could run compute. Report: peak bandwidth (GB/s), average latency (us), SM count, and overlap efficiency percentage.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q6: Explain the tradeoff between SM count and communication throughput in DeepEP.</strong>
+            <p>Communication kernels use SMs for: (1) packing tokens into send buffers, (2) FP8 quantization, (3) coordinating with the NIC via polling loops, and (4) writing completion signals. More SMs means faster token packing and more parallelism for multi-stream RDMA writes — up to a point. The bottleneck shifts: at low SM counts, the NIC is underutilized (the kernel cannot feed it fast enough). At high SM counts, the NIC is saturated, and extra SMs just idle or cause contention. V2 computes the crossover analytically: given NIC bandwidth B_NIC and token-packing throughput per SM T_SM, you need ceil(B_NIC / T_SM) SMs to saturate the NIC. For a CX7 at 90 GB/s with modern Hopper SMs packing at ~15 GB/s each, that is about 6-12 SMs. Every SM beyond that is wasted — and that waste directly costs compute throughput for the model&apos;s attention and expert layers.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Architecture &amp; Design</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q7: Why did DeepEP switch from NVSHMEM to NCCL Gin in V2?</strong>
+            <p>Four reasons: (1) Dependency weight: NVSHMEM requires a separate installation with its own build process, version constraints, and CUDA compatibility matrix. NCCL Gin is header-only — no build step, just include headers. (2) Communicator reuse: In a real training run, you already have NCCL communicators for all-reduce (data parallel gradients) and tensor parallel collectives. NVSHMEM cannot reuse these — it manages its own transport. Gin reuses your existing NCCL communicators, reducing memory overhead and setup time. (3) Performance: NVSHMEM&apos;s symmetric heap model adds constraints on memory layout that can conflict with PyTorch tensor allocation. Gin works with arbitrary registered buffers. (4) Ecosystem: NCCL is maintained by NVIDIA with wide support; NVSHMEM is less commonly used and has seen fewer updates in the multi-GPU space.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q8: How does handle caching work and what are the risks of using a stale handle?</strong>
+            <p>Handle caching: after the first decode step, you save the EPHandle returned by dispatch(). On subsequent steps, you pass it back as cached_handle. This skips: (a) the GPU-side histogram to count tokens per expert, (b) the CPU-side prefix sum to build buffer offsets, (c) any host-device sync to retrieve those counts. Risk: a stale handle means using the token routing from iteration N for iteration N+k. If the gating network produces different routing decisions, you send tokens to wrong experts. In practice, for autoregressive decode, the KV cache means the model state evolves slowly, and the router output changes very little step-to-step — so stale handles are usually safe. But for prefill (many new tokens at once) or if the input distribution shifts sharply, you must refresh the handle. DeepEP leaves this decision to the caller, which is the correct abstraction boundary: the library provides the mechanism, the model code decides the policy.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Debugging &amp; Ops</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q9: A dispatch call in production is occasionally 10x slower than expected. How do you diagnose it?</strong>
+            <p>Methodical approach: (1) Measure variance — is it random or correlated with specific ranks? Use EP_BUFFER_DEBUG=1 to get barrier timing data from the kernel. If one rank consistently arrives late, that rank is the bottleneck (either load imbalance or hardware issue). (2) Network level: check for congestion. Enable InfiniBand port counters monitoring. Look for excessive retransmissions, credit waits, or queue depth spikes. (3) Load imbalance: if some GPUs receive 10x more tokens than others (hot experts), their GEMM takes longer, delaying the combine phase. The dispatch itself is fast, but the combine blocks waiting for slow experts. Solution: expert capacity capping or load-aware routing. (4) PCIe saturation: on multi-NIC nodes, verify GPU-NIC PCIe affinity. A GPU sending over a NIC on the wrong PCIe root complex traverses PCIe bridges, halving bandwidth. (5) Power throttling: GPU frequency reduces under thermal stress. Profile with nvidia-smi dmon and look for reduced SM clock during the slow interval.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q10: How would you add a new collective operation (e.g., a butterfly all-reduce) to DeepEP&apos;s architecture?</strong>
+            <p>Following the existing pattern: (1) Write the CUDA kernel in csrc/elastic/ as a new .hpp file — implement the scatter/gather/reduction logic using the existing mbarrier and RDMA primitives from csrc/elastic/utils.hpp. (2) Add a PyBind11 binding in python_api.cpp that exposes the C++ function to Python, following the same signature pattern as dispatch_impl and combine_impl. (3) Add a Python method to ElasticBuffer in deep_ep/buffers/elastic.py that: validates inputs, checks buffer size, computes SM count analytically (or provide a calculator function), calls the C++ binding, and wraps the result in EventOverlap. (4) Add to the JIT compilation path so the new kernel is compiled at first use. (5) Add tests in tests/elastic/. The key design constraint: the new operation must work within the pre-registered buffer model — you cannot allocate new memory during a collective call without CPU involvement, which would break async operation.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Advanced Topics</h2>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q11: What is the Engram feature in DeepEP and how does it achieve zero SM occupation?</strong>
+            <p>Engram is a remote KV cache fetch primitive: when a GPU needs KV tensors stored on another GPU (for cross-node attention or paged KV offloading), it uses Engram to pull them via RDMA. The "0 SM" claim means: unlike dispatch/combine which run CUDA kernels on SMs to orchestrate the transfer, Engram uses RDMA one-sided reads initiated directly by the NIC without any kernel running on the GPU. The source GPU registers its KV cache buffers at startup. The requesting GPU posts a work request to the NIC specifying source address, destination address, and size. The NIC DMA-reads from source GPU memory and DMA-writes to destination GPU memory — all transparent to both GPUs&apos; SMs. The only SM cost is polling for completion, which can be eliminated by using RDMA completion events. This is possible because Engram&apos;s access pattern is simpler than dispatch: there is no routing, no variable-size packing, no FP8 conversion — just bulk memory copy between known addresses.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Q12: Given the V2 performance numbers, when would you choose EP=8 (intranode only) vs EP=64 (internode) for a production MoE deployment?</strong>
+            <p>Decision framework: (1) NVLink bandwidth (726 GB/s) vs RDMA bandwidth (90 GB/s) is an 8x ratio — meaning intranode EP is ~8x faster for the same data volume. If your model fits within one node (8-16 GPUs), prefer intranode EP. (2) But a larger EP domain means fewer tokens per expert per step — each expert receives 1/EP fraction of tokens. For training throughput with 8K token batches: EP=8 means each expert receives ~8K*topk/8 = 8K tokens, filling expert GEMM nicely. EP=64 means ~1K tokens per expert — potentially under-utilizing tensor cores. (3) For inference decode with batch_size=1: EP=8 already divides 1 token to 8 experts poorly; scaling to EP=64 makes it worse, not better. Decode at large EP requires batching many requests together to maintain tensor core utilization. (4) Practical trade-off: use EP=8 (intranode NVLink) for single-node inference serving and training with moderate batch sizes; scale to EP=64 only when model quality requires more experts than fit on one node and when batch sizes are large enough to keep GPUs busy despite the extra communication cost.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Final Quiz: Scenario-Based</h2>
+
+        <div class="quiz-container" id="quiz-module7">
+          <div class="quiz-question-block"
+               data-correct="option-b"
+               data-explanation-right="Exactly. Dispatch in decode is latency-bound not bandwidth-bound — you have 1 token per GPU per step, so there is not enough data to saturate the NIC anyway. The dominant cost is round-trip time. Setting up dedicated QPs with RDMA write with immediate (which skips the receiver-side polling overhead of normal RDMA writes) reduces latency at the cost of slightly lower maximum bandwidth — exactly the right tradeoff for decode."
+               data-explanation-wrong="Consider what matters during decode: you have 1 token per GPU. Bandwidth utilization will be low regardless. What metric directly controls time-to-next-token for the user?">
+            <h3 class="quiz-question">You are profiling a DeepSeek-V3 inference deployment. The model runs at 20 tok/s during decode. Nsight shows EP dispatch occupies 4ms per decode step (out of 50ms total). The NIC is only 8% utilized during dispatch. What is the most likely root cause and fix?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Not enough SMs allocated to communication — increase num_sms to saturate the NIC</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>Normal-priority mode is used in decode — switch to low-latency mode which optimizes for round-trip time rather than bandwidth saturation</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>FP8 dispatch disabled — enable it to reduce bytes transferred and improve NIC utilization</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>EP domain too small — scale to more GPUs so each rank sends more tokens per step</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <div class="quiz-question-block"
+               data-correct="option-c"
+               data-explanation-right="Correct. The symptom is high variance on one rank. The most common cause in MoE is hot experts — certain experts receive disproportionately many tokens, taking much longer for GEMM, and the combine phase cannot start until all experts finish. This is load imbalance, not a hardware or network issue. The fix is expert load balancing (adding auxiliary losses to encourage balanced routing) or capacity factors (drop tokens beyond a per-expert limit, accept some degradation for better latency predictability)."
+               data-explanation-wrong="The key symptom is that one rank is consistently slow, not all ranks. What could make one expert GPU take much longer than others even if the network is healthy?">
+            <h3 class="quiz-question">You see in Nsight Systems that 7 of 8 GPUs complete their combine kernel in 2ms, but GPU 3 takes 18ms. Every step, it is the same GPU that lags. What is the most likely cause?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>GPU 3 has a hardware defect affecting its NIC connection</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>GPU 3 is running a different CUDA version than the other GPUs</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>GPU 3 holds hot experts that receive far more tokens than average, causing longer expert GEMM execution before combine can complete</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The handle cache on GPU 3 is stale and is routing tokens to wrong experts, causing retransmissions</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module7')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module7')">Try Again</button>
+        </div>
+
+        <div class="callout callout-accent animate-in" style="margin-top: var(--space-12)">
+          <div class="callout-icon">🎓</div>
+          <div class="callout-content">
+            <strong class="callout-title">Course Complete</strong>
+            <p>You have covered Expert Parallelism fundamentals, DeepEP&apos;s architecture, token dispatch internals, RDMA and NVLink mechanics, kernel path selection, real performance PRs, and 12 senior-engineer interview questions. The DeepEP codebase at github.com/deepseek-ai/DeepEP is the definitive reference — read csrc/elastic/dispatch.hpp and csrc/elastic/combine.hpp to go deeper on the kernel implementations.</p>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>
+  </main>
+
+</body>
+</html>

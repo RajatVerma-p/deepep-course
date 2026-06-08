@@ -1,0 +1,246 @@
+<section class="module" id="module-2" style="background: var(--color-bg-warm)">
+  <div class="module-content">
+    <header class="module-header animate-in">
+      <span class="module-number">02</span>
+      <h1 class="module-title">The DeepEP Architecture</h1>
+      <p class="module-subtitle">How Python, C++, CUDA kernels, and network backends fit together — and why the layered design matters.</p>
+    </header>
+
+    <div class="module-body">
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The Layered Stack</h2>
+        <p>
+          DeepEP is like an iceberg. The Python API you call is the tip.
+          Underneath sits a C++ binding layer, then
+          <span class="term" data-definition="CUDA kernels: programs that run directly on the GPU, written in a C-like language. They execute in parallel across thousands of GPU cores (streaming multiprocessors). DeepEP's kernels handle token packing, FP8 quantization, and the actual GPU-to-GPU data movement.">CUDA kernels</span>
+          compiled at runtime via
+          <span class="term" data-definition="JIT (Just-In-Time) compilation: compiling code right before it runs, rather than ahead of time. DeepEP uses JIT so the library needs no CUDA build step during pip install — kernels are compiled on first use and cached for future runs.">JIT</span>,
+          then the
+          <span class="term" data-definition="NCCL Gin backend: a lightweight, header-only extension to NCCL that provides the raw GPU-to-GPU RDMA operations DeepEP needs. 'Gin' refers to the internal backend name. It allows reusing existing NCCL communicators while adding fine-grained control over queue pairs and memory registration.">NCCL Gin backend</span>
+          for raw GPU-to-GPU data movement.
+        </p>
+
+        <div class="file-tree animate-in">
+          <div class="ft-folder open">
+            <span class="ft-name">deep_ep/</span>
+            <span class="ft-desc">Python package — what your model code imports</span>
+            <div class="ft-children">
+              <div class="ft-file">
+                <span class="ft-name">buffers/elastic.py</span>
+                <span class="ft-desc">ElasticBuffer class — the single unified API for all EP operations</span>
+              </div>
+              <div class="ft-file">
+                <span class="ft-name">buffers/legacy.py</span>
+                <span class="ft-desc">V1 Buffer class — kept for backward compatibility</span>
+              </div>
+              <div class="ft-folder">
+                <span class="ft-name">utils/</span>
+                <span class="ft-desc">EventOverlap, math helpers, NIC detection</span>
+              </div>
+            </div>
+          </div>
+          <div class="ft-folder open">
+            <span class="ft-name">csrc/</span>
+            <span class="ft-desc">C++ and CUDA source — compiled to a .so via JIT at runtime</span>
+            <div class="ft-children">
+              <div class="ft-folder">
+                <span class="ft-name">csrc/elastic/</span>
+                <span class="ft-desc">V2 kernel headers: dispatch.hpp, combine.hpp, engram.hpp</span>
+              </div>
+              <div class="ft-folder">
+                <span class="ft-name">csrc/kernels/</span>
+                <span class="ft-desc">Low-level GPU kernels for token packing, FP8 conversion</span>
+              </div>
+              <div class="ft-file">
+                <span class="ft-name">csrc/python_api.cpp</span>
+                <span class="ft-desc">PyBind11 bridge: exposes C++ functions to Python</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The Group Chat: How Components Talk</h2>
+        <p>Watch a dispatch call travel from Python down to the network — and back up.</p>
+
+        <div class="chat-window" id="chat-module2">
+          <div class="chat-messages">
+            <div class="chat-message" data-msg="0" data-sender="model" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-4)">M</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-4)">Model Code</span>
+                <p>buffer.dispatch(x, topk_idx=routing_decisions, num_experts=256, async_with_compute_stream=True)</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="1" data-sender="elastic" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-1)">E</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-1)">ElasticBuffer</span>
+                <p>Got it. Checking if we have enough buffer space... calculating SM count analytically... calling _C.dispatch_impl()</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="2" data-sender="cpp" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-2)">C</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-2)">C++ Binding</span>
+                <p>Received tensor pointers. Launching CUDA kernel on communication stream. Setting up QP (Queue Pair) connections via Gin backend.</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="3" data-sender="kernel" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-3)">K</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-3)">CUDA Kernel</span>
+                <p>Packing tokens into contiguous buffers. Converting FP16 to FP8. Initiating RDMA write to remote GPU memory. Running on 12 SMs so compute can use the rest.</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="4" data-sender="elastic" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-1)">E</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-1)">ElasticBuffer</span>
+                <p>Returning (recv_x, recv_topk_idx, recv_topk_weights, handle, event) to model code. Call event.current_stream_wait() before using results.</p>
+              </div>
+            </div>
+            <div class="chat-message" data-msg="5" data-sender="model" style="display:none">
+              <div class="chat-avatar" style="background: var(--color-actor-4)">M</div>
+              <div class="chat-bubble">
+                <span class="chat-sender" style="color: var(--color-actor-4)">Model Code</span>
+                <p>Running GEMM computation on local experts while communication is still in flight. Then event.current_stream_wait(). Now using received tokens.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="chat-typing" id="chat-module2-typing" style="display:none">
+            <div class="chat-avatar" id="chat-module2-typing-avatar">?</div>
+            <div class="chat-typing-dots">
+              <span class="typing-dot"></span>
+              <span class="typing-dot"></span>
+              <span class="typing-dot"></span>
+            </div>
+          </div>
+
+          <div class="chat-controls">
+            <button class="btn chat-next-btn">Next Message</button>
+            <button class="btn chat-all-btn">Play All</button>
+            <button class="btn chat-reset-btn">Replay</button>
+            <span class="chat-progress"></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">The ElasticBuffer API in Plain English</h2>
+        <p>
+          In V2, all EP operations — high-throughput and low-latency — are unified under a single
+          <span class="term" data-definition="ElasticBuffer: the central object in DeepEP V2. You create one per process group and reuse it across many dispatch/combine calls. It pre-allocates GPU memory for communication buffers, calculates the optimal SM count analytically, and manages the NCCL Gin backend connections.">ElasticBuffer</span>
+          interface. Here is what creating one looks like, translated to plain English:
+        </p>
+
+        <div class="translation-block animate-in">
+          <div class="translation-code">
+            <span class="translation-label">CODE</span>
+            <pre><code>
+<span class="code-line"><span class="code-function">_buffer</span> = <span class="code-function">ElasticBuffer</span>(</span>
+<span class="code-line">    group,</span>
+<span class="code-line">    <span class="code-property">num_max_tokens_per_rank</span>=<span class="code-number">8192</span>,</span>
+<span class="code-line">    <span class="code-property">hidden</span>=<span class="code-number">7168</span>,</span>
+<span class="code-line">    <span class="code-property">num_topk</span>=<span class="code-number">8</span>,</span>
+<span class="code-line">    <span class="code-property">use_fp8_dispatch</span>=<span class="code-keyword">True</span>,</span>
+<span class="code-line">)</span>
+<span class="code-line"><span class="code-function">_num_comm_sms</span> = <span class="code-function">_buffer</span>.<span class="code-function">get_theoretical_num_sms</span>(</span>
+<span class="code-line">    <span class="code-property">num_experts</span>=<span class="code-number">256</span>, <span class="code-property">num_topk</span>=<span class="code-number">8</span></span>
+<span class="code-line">)</span>
+            </code></pre>
+          </div>
+          <div class="translation-english">
+            <span class="translation-label">PLAIN ENGLISH</span>
+            <div class="translation-lines">
+              <p class="tl">Create a communication buffer for this group of GPUs...</p>
+              <p class="tl">Tell it which process group (set of GPUs) will communicate</p>
+              <p class="tl">Max tokens any one GPU will hold at once (for buffer sizing)</p>
+              <p class="tl">The size of each token embedding vector (7168 for DeepSeek-V3)</p>
+              <p class="tl">Each token routes to top-8 experts</p>
+              <p class="tl">Send tokens in compressed FP8 format to save 2x bandwidth</p>
+              <p class="tl">Close the constructor</p>
+              <p class="tl">Ask the buffer: how many GPU cores should I reserve for communication?</p>
+              <p class="tl">It calculates analytically — no auto-tuning needed (a V2 improvement)</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: What does "analytical SM calculation" mean and why is it an improvement over V1?</strong>
+            <p>V1 used auto-tuning: it ran multiple trial dispatches with different SM counts, measured throughput, and picked the best one. This added startup latency and could give wrong answers on different hardware. V2 uses a mathematical model based on the NIC bandwidth, NVLink bandwidth, number of experts, and hidden dimension to compute the theoretically optimal SM count before any actual communication runs. No measurement needed, no warmup overhead — just math.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Intranode vs Internode: Two Different Highways</h2>
+        <p>
+          DeepEP handles two fundamentally different transport paths, and picks the right one automatically based on your cluster topology.
+        </p>
+
+        <div class="pattern-cards stagger-children animate-in">
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-1)">
+            <div class="pattern-icon" style="background: var(--color-actor-1)">🔗</div>
+            <h4 class="pattern-title">NVLink (Intranode)</h4>
+            <p class="pattern-desc">GPUs on the same physical server. Bandwidth: up to 740 GB/s on SM100. Direct peer memory access — no CPU involvement.</p>
+          </div>
+          <div class="pattern-card animate-in" style="border-top: 3px solid var(--color-actor-2)">
+            <div class="pattern-icon" style="background: var(--color-actor-2)">📡</div>
+            <h4 class="pattern-title">RDMA (Internode)</h4>
+            <p class="pattern-desc">GPUs on different servers, connected via InfiniBand. Bandwidth: ~90 GB/s per NIC. GPU writes directly to remote GPU memory — no TCP stack.</p>
+          </div>
+        </div>
+
+        <div class="callout callout-insight animate-in">
+          <div class="callout-icon">🎯</div>
+          <div class="callout-content">
+            <strong class="callout-title">Interview Question: In an EP 8x4 deployment (8 GPUs per node, 4 nodes), how does DeepEP route a token from GPU 0 (node 0) to an expert on GPU 5 (node 2)?</strong>
+            <p>DeepEP uses a "hybrid" topology-aware routing: instead of sending directly over RDMA from GPU 0 to a GPU on node 2 (which wastes bandwidth on cross-node links), it first uses NVLink to send the token to the GPU on node 0 that shares the same "orbit" (same slot index) as the destination. That GPU then forwards via RDMA to its peer on node 2, who uses NVLink to reach the final destination. This rail-optimized forwarding reduces total RDMA traffic at the cost of one extra NVLink hop — a worthwhile tradeoff given NVLink bandwidth dwarfs RDMA bandwidth.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="screen animate-in">
+        <h2 class="screen-heading">Module 2 Quiz</h2>
+
+        <div class="quiz-container" id="quiz-module2">
+          <div class="quiz-question-block"
+               data-correct="option-b"
+               data-explanation-right="Correct. DeepEP uses JIT compilation so the kernels are compiled at first use and cached. This means zero CUDA build step during pip install — the library stays lightweight. The tradeoff is a one-time compilation delay on first run."
+               data-explanation-wrong="Think about why a library that uses JIT would avoid requiring CUDA at install time. What does JIT defer that ahead-of-time compilation does eagerly?">
+            <h3 class="quiz-question">A colleague complains that installing DeepEP does not require any CUDA build step, but the first inference job takes 20 extra seconds. What is the most likely explanation?</h3>
+            <div class="quiz-options">
+              <button class="quiz-option" data-value="option-a" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>DeepEP is downloading kernels from the internet on first use</span>
+              </button>
+              <button class="quiz-option" data-value="option-b" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>JIT is compiling the CUDA kernels for your specific GPU architecture on first use, then caching them in EP_JIT_CACHE_DIR</span>
+              </button>
+              <button class="quiz-option" data-value="option-c" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>The ElasticBuffer is running auto-tuning to find the optimal SM count for your hardware</span>
+              </button>
+              <button class="quiz-option" data-value="option-d" onclick="selectOption(this)">
+                <div class="quiz-option-radio"></div>
+                <span>NCCL is establishing communicators across all ranks for the first time</span>
+              </button>
+            </div>
+            <div class="quiz-feedback"></div>
+          </div>
+
+          <button class="quiz-check-btn" onclick="checkQuiz('quiz-module2')">Check Answers</button>
+          <button class="quiz-reset-btn" onclick="resetQuiz('quiz-module2')">Try Again</button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</section>
